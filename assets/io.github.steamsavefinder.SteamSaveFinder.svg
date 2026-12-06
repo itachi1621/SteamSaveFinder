@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="52%" stop-color="#1c71d8"/>
+      <stop offset="100%" stop-color="#613583"/>
+    </linearGradient>
+    <linearGradient id="folderTop" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#dce9fa"/>
+      <stop offset="100%" stop-color="#b8d4f4"/>
+    </linearGradient>
+    <linearGradient id="folderFront" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e3eefc"/>
+    </linearGradient>
+    <linearGradient id="pad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#241f31"/>
+      <stop offset="100%" stop-color="#3d3846"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#33d17a"/>
+      <stop offset="100%" stop-color="#26a269"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded GNOME squircle base -->
+  <rect x="8" y="10" width="112" height="112" rx="26" fill="#000000" opacity="0.18"/>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1"/>
+
+  <!-- Folder back tab -->
+  <path d="M24 39 c0-5 4-9 9-9 h19 l8 9 h35 c5 0 9 4 9 9 v10 H24 z" fill="url(#folderTop)"/>
+
+  <!-- Folder front body -->
+  <rect x="24" y="45" width="80" height="54" rx="10" fill="url(#folderFront)"/>
+
+  <!-- Gamepad silhouette -->
+  <path d="M46 57 h36 c7.5 0 12.5 6 11.2 14.2 l-2.2 10.6 c-1 4.2-4.2 6.2-8.2 5 l-7.2-4.2 H52.4 l-7.2 4.2 c-4 1.2-7.2-0.8-8.2-5 l-2.2-10.6 C33.5 63 38.5 57 46 57 z" fill="url(#pad)"/>
+
+  <!-- D-pad -->
+  <rect x="44.5" y="67.5" width="11" height="3.6" rx="1.6" fill="#ffffff"/>
+  <rect x="48.2" y="63.8" width="3.6" height="11" rx="1.6" fill="#ffffff"/>
+
+  <!-- Action buttons -->
+  <circle cx="78" cy="65.5" r="2.6" fill="#57e389"/>
+  <circle cx="83.5" cy="70.5" r="2.6" fill="#ffbe6f"/>
+  <circle cx="72.5" cy="70.5" r="2.6" fill="#99c1f1"/>
+  <circle cx="78" cy="75.5" r="2.6" fill="#f66151"/>
+
+  <!-- Save / Sync corner badge -->
+  <circle cx="98" cy="96" r="16" fill="#ffffff" opacity="0.96"/>
+  <circle cx="98" cy="96" r="13.5" fill="url(#badge)"/>
+  <!-- Down-arrow into tray (save/backup glyph) -->
+  <path d="M98 88.5 v9.5 M93.5 94 l4.5 4.5 4.5-4.5 M92 102 h12" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
