@@ -1,0 +1,10 @@
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+tests/
+README.md
+LICENSE
+install.sh
+Dockerfile
+.dockerignore
