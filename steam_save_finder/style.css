@@ -1,0 +1,136 @@
+/* Steam Save Finder – custom styling on top of libadwaita */
+
+.game-row {
+  padding: 6px 4px;
+}
+
+.game-thumb {
+  border-radius: 8px;
+}
+
+.thumb-placeholder {
+  border-radius: 8px;
+  min-width: 104px;
+  min-height: 49px;
+}
+
+.thumb-placeholder label {
+  color: white;
+  font-weight: 800;
+  font-size: 1.1em;
+  text-shadow: 0 1px 2px alpha(black, 0.4);
+}
+
+.ph-0 { background-image: linear-gradient(135deg, #3584e4, #1c71d8 60%, #613583); }
+.ph-1 { background-image: linear-gradient(135deg, #2ec27e, #26a269 60%, #1a5fb4); }
+.ph-2 { background-image: linear-gradient(135deg, #f6d32d, #e66100); }
+.ph-3 { background-image: linear-gradient(135deg, #ed333b, #a51d2d 60%, #613583); }
+.ph-4 { background-image: linear-gradient(135deg, #c061cb, #813d9c 60%, #1c71d8); }
+.ph-5 { background-image: linear-gradient(135deg, #865e3c, #63452c 60%, #3d3846); }
+.ph-6 { background-image: linear-gradient(135deg, #33d17a, #1a5fb4); }
+.ph-7 { background-image: linear-gradient(135deg, #ff7800, #c64600 60%, #a51d2d); }
+
+.game-title {
+  font-weight: 700;
+}
+
+.badge {
+  font-size: 0.72em;
+  font-weight: 800;
+  padding: 1px 8px;
+  border-radius: 999px;
+  letter-spacing: 0.3px;
+}
+
+.badge.proton  { background-color: alpha(#9141ac, 0.20); color: #b15cc9; }
+.badge.native  { background-color: alpha(#26a269, 0.20); color: #2ea86d; }
+.badge.nonsteam{ background-color: alpha(#e66100, 0.20); color: #e66100; }
+.badge.steam   { background-color: alpha(#3584e4, 0.20); color: #4a90e2; }
+.badge.neutral { background-color: alpha(currentColor, 0.10); }
+.badge.success { background-color: alpha(#26a269, 0.20); color: #2ea86d; }
+.badge.warning { background-color: alpha(#e5a50a, 0.22); color: #c88800; }
+
+.badge.on-hero {
+  background-color: alpha(black, 0.45);
+  color: white;
+}
+
+.filter-chips button {
+  padding: 2px 12px;
+  min-height: 26px;
+  border-radius: 999px;
+  font-weight: 600;
+  font-size: 0.9em;
+}
+
+.hero {
+  min-height: 220px;
+}
+
+.hero-shade {
+  background-image: linear-gradient(to bottom,
+      alpha(black, 0.0) 0%,
+      alpha(black, 0.15) 45%,
+      alpha(black, 0.70) 100%);
+}
+
+.hero-title {
+  color: white;
+  font-size: 26pt;
+  font-weight: 800;
+  text-shadow: 0 2px 8px alpha(black, 0.6);
+}
+
+.hero-sub {
+  color: alpha(white, 0.85);
+  font-weight: 600;
+  text-shadow: 0 1px 4px alpha(black, 0.6);
+}
+
+.hero-logo {
+  filter: drop-shadow(0 2px 6px alpha(black, 0.5));
+}
+
+.action-bar button.pill {
+  padding: 8px 20px;
+}
+
+.best-card {
+  padding: 16px 18px;
+  border-radius: 14px;
+}
+
+.best-card .eyebrow {
+  font-size: 0.78em;
+  font-weight: 800;
+  letter-spacing: 1px;
+  opacity: 0.7;
+}
+
+.best-card .best-path {
+  font-family: monospace;
+  font-size: 0.95em;
+}
+
+.path-label {
+  font-family: monospace;
+  font-size: 0.9em;
+}
+
+.dim-row {
+  opacity: 0.65;
+}
+
+.status-strip {
+  padding: 6px 12px;
+  border-top: 1px solid alpha(currentColor, 0.08);
+}
+
+.count-label {
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.sidebar-tools {
+  padding: 0 10px 8px 10px;
+}

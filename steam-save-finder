@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Launcher script for Steam Save Finder."""
+
+import os
+import sys
+
+# Ensure the package directory is importable even when invoked via a symlink
+ROOT = os.path.dirname(os.path.realpath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from steam_save_finder.ui import main
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
