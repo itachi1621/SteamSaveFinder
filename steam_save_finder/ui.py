@@ -1631,5 +1631,7 @@ class Application(Adw.Application):
 
 
 def main(argv=None) -> int:
+    GLib.set_prgname(APP_ID)
+    GLib.set_application_name(APP_NAME)
     app = Application()
     return app.run(argv)
