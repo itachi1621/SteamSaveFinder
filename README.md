@@ -72,6 +72,11 @@ Install the desktop entry, application icon (SVG + 256×256 PNG), and `~/.local/
 ./install.sh
 ```
 
+To remove the desktop entry, icon, and `~/.local/bin` symlink later (your save backups are always preserved):
+```bash
+./uninstall.sh          # pass --purge to also clear app config & cache
+```
+
 ---
 
 ## Running with Docker
@@ -123,6 +128,7 @@ docker run --rm \
 SteamSaveFinder/
 ├── steam-save-finder                 # Executable launcher script
 ├── install.sh                        # User-local desktop entry & icon installer
+├── uninstall.sh                      # Removes desktop entry, icons & CLI symlink
 ├── Dockerfile                        # Ubuntu 24.04 + GTK4/libadwaita container image
 ├── .dockerignore                     # Keeps Docker build context lean
 ├── assets/

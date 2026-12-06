@@ -6,5 +6,6 @@ tests/
 README.md
 LICENSE
 install.sh
+uninstall.sh
 Dockerfile
 .dockerignore
