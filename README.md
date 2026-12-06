@@ -74,6 +74,38 @@ Install the desktop entry, application icon (SVG + 256×256 PNG), and `~/.local/
 
 ---
 
+## Running with Docker
+
+Build the image locally:
+```bash
+docker build -t steam-save-finder .
+```
+
+Run with **X11**, your Steam home directory, optional secondary drives (e.g. `/mnt/storage`), and your host D-Bus session (so **Jump to Save Folder** opens your host file manager):
+```bash
+xhost +local:docker
+
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -e DISPLAY="$DISPLAY" \
+  -e HOME="$HOME" \
+  -e XDG_RUNTIME_DIR="/run/user/$(id -u)" \
+  -e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+  -v /tmp/.X11-unix:/tmp/.X11-unix:ro \
+  -v "/run/user/$(id -u)/bus:/run/user/$(id -u)/bus" \
+  -v "$HOME:$HOME" \
+  -v /mnt/storage:/mnt/storage \
+  --device /dev/dri:/dev/dri \
+  steam-save-finder
+```
+
+> **Notes:**
+> - Mount any extra game drives at the **same path** inside the container (e.g. `-v /mnt/storage:/mnt/storage`) so paths in Steam's `libraryfolders.vdf` and `shortcuts.vdf` resolve identically.
+> - On **Wayland**, add `-e WAYLAND_DISPLAY="$WAYLAND_DISPLAY"` and `-v "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"`.
+> - If running without GPU acceleration, remove `--device /dev/dri:/dev/dri` and pass `-e GSK_RENDERER=cairo`.
+
+---
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -91,6 +123,8 @@ Install the desktop entry, application icon (SVG + 256×256 PNG), and `~/.local/
 SteamSaveFinder/
 ├── steam-save-finder                 # Executable launcher script
 ├── install.sh                        # User-local desktop entry & icon installer
+├── Dockerfile                        # Ubuntu 24.04 + GTK4/libadwaita container image
+├── .dockerignore                     # Keeps Docker build context lean
 ├── assets/
 │   ├── io.github.steamsavefinder.SteamSaveFinder.svg
 │   └── icons/hicolor/                # Scalable SVG & 256x256 PNG app icons
