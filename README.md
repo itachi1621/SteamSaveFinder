@@ -54,15 +54,18 @@ pip install -r requirements-windows.txt
 python run_windows.py
 ```
 
-### Option 3 — Build a Standalone `.exe` (`SteamSaveFinder.exe`)
+### Option 3 — Build a Single-File `.exe` (`SteamSaveFinder.exe`)
 Double-click or run:
 ```bat
 build_windows.bat
 ```
-This uses PyInstaller (`SteamSaveFinder.spec`) with the bundled multi-resolution Windows icon (`assets\steam-save-finder.ico`) to build:
+This uses PyInstaller (`SteamSaveFinder.spec`) with the bundled multi-resolution Windows icon (`assets\steam-save-finder.ico`) to build a standalone single-file executable:
 ```text
-dist\SteamSaveFinder\SteamSaveFinder.exe
+dist\SteamSaveFinder.exe
 ```
+
+### Option 4 — Automated GitHub Actions Build
+Pushing to the `windows` branch (or running **Build Windows Single-File EXE** manually in the GitHub **Actions** tab) automatically runs unit tests on `windows-latest`, builds `SteamSaveFinder.exe` + its `.sha256` checksum, and uploads it as a downloadable artifact (and attaches it to a GitHub Release on `v*` tags).
 
 ---
 
@@ -81,6 +84,7 @@ dist\SteamSaveFinder\SteamSaveFinder.exe
 
 ```text
 SteamSaveFinder/
+├── .github/workflows/build-windows.yml  # GitHub Actions single-file .exe builder
 ├── run_windows.py                    # Top-level Windows / PyInstaller entry point
 ├── run_windows.bat                   # One-click Windows venv bootstrapper & launcher
 ├── build_windows.bat                 # Standalone Windows .exe builder

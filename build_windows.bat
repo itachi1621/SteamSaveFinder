@@ -22,6 +22,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo Build complete! Output: dist\SteamSaveFinder\SteamSaveFinder.exe
+echo Build complete! Output: dist\SteamSaveFinder.exe
 pause
 endlocal
