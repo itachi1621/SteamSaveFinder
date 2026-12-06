@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for building SteamSaveFinder.exe on Windows."""
+"""PyInstaller spec for building a single-file SteamSaveFinder.exe on Windows."""
 
 from pathlib import Path
 
@@ -12,7 +12,15 @@ a = Analysis(
     datas=[
         (str(ROOT / "assets" / "steam-save-finder.ico"), "assets"),
         (
-            str(ROOT / "assets" / "icons" / "hicolor" / "256x256" / "apps" / "io.github.steamsavefinder.SteamSaveFinder.png"),
+            str(
+                ROOT
+                / "assets"
+                / "icons"
+                / "hicolor"
+                / "256x256"
+                / "apps"
+                / "io.github.steamsavefinder.SteamSaveFinder.png"
+            ),
             "assets/icons/hicolor/256x256/apps",
         ),
     ],
@@ -29,23 +37,17 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
+    a.binaries,
+    a.datas,
     [],
-    exclude_binaries=True,
     name="SteamSaveFinder",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    console=False,
-    icon=str(ROOT / "assets" / "steam-save-finder.ico"),
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
-    name="SteamSaveFinder",
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    icon=str(ROOT / "assets" / "steam-save-finder.ico"),
 )
