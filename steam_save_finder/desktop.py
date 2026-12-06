@@ -1,4 +1,4 @@
-"""Desktop integration helpers (file manager reveal, URIs, formatting)."""
+"""Desktop integration helpers (Windows File Explorer / Linux file manager reveal, URIs, formatting)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import subprocess
 import time
 
-from gi.repository import Gio, GLib
+from .platform_win import IS_WINDOWS
 
 HOME = os.path.expanduser("~")
 
@@ -15,11 +15,15 @@ HOME = os.path.expanduser("~")
 def pretty_path(path: str) -> str:
     if not path:
         return ""
-    if path == HOME:
+    norm = os.path.normpath(path)
+    if IS_WINDOWS:
+        # Keep clean Windows paths (e.g. C:\Users\... or shortened %USERPROFILE% if long)
+        return norm
+    if norm == HOME:
         return "~"
-    if path.startswith(HOME + "/"):
-        return "~" + path[len(HOME):]
-    return path
+    if norm.startswith(HOME + os.sep):
+        return "~" + norm[len(HOME):]
+    return norm
 
 
 def format_bytes(num: int) -> str:
@@ -55,24 +59,47 @@ def format_timestamp(ts: float) -> str:
         return "Unknown"
 
 
+def _nearest_existing_parent(path: str) -> str:
+    probe = os.path.normpath(path)
+    while probe:
+        if os.path.exists(probe):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return ""
+
+
 def open_in_file_manager(path: str, highlight: str = "") -> tuple[bool, str]:
-    """Open `path` in the user's file manager, optionally highlighting a specific file."""
+    """Open `path` in Windows File Explorer or Linux file manager, optionally highlighting a file."""
     target_file = highlight if highlight and os.path.exists(highlight) else ""
     target_dir = path
 
     if not os.path.exists(target_dir):
-        # Try climbing up to the nearest existing parent directory if the leaf does not exist yet
-        probe = target_dir
-        while probe and probe != "/" and not os.path.exists(probe):
-            probe = os.path.dirname(probe.rstrip("/"))
-        if not probe or not os.path.exists(probe):
+        probe = _nearest_existing_parent(target_dir)
+        if not probe:
             return False, f"Path does not exist: {pretty_path(path)}"
         target_dir = probe
         target_file = ""
 
-    # 1. Try FreeDesktop FileManager1 DBus interface (highlights exact file when provided)
+    if IS_WINDOWS:
+        try:
+            if target_file:
+                win_file = os.path.normpath(target_file)
+                subprocess.Popen(["explorer", f"/select,{win_file}"])
+                return True, f"Revealed {os.path.basename(win_file)}"
+            win_dir = os.path.normpath(target_dir)
+            os.startfile(win_dir)
+            return True, f"Opened {pretty_path(win_dir)}"
+        except OSError as exc:
+            return False, f"Could not open File Explorer: {exc}"
+
+    # Linux fallback (works with or without PyGObject)
     if target_file:
         try:
+            from gi.repository import Gio, GLib
+
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             uri = Gio.File.new_for_path(target_file).get_uri()
             bus.call_sync(
@@ -90,15 +117,6 @@ def open_in_file_manager(path: str, highlight: str = "") -> tuple[bool, str]:
         except Exception:
             pass
 
-    # 2. Try Gio default handler for folder URI
-    uri = Gio.File.new_for_path(target_dir).get_uri()
-    try:
-        if Gio.AppInfo.launch_default_for_uri(uri, None):
-            return True, f"Opened {pretty_path(target_dir)}"
-    except Exception:
-        pass
-
-    # 3. Fallback to xdg-open
     try:
         subprocess.Popen(
             ["xdg-open", target_dir],
@@ -114,11 +132,12 @@ def open_in_file_manager(path: str, highlight: str = "") -> tuple[bool, str]:
 def open_uri(uri: str) -> bool:
     if not uri:
         return False
-    try:
-        if Gio.AppInfo.launch_default_for_uri(uri, None):
+    if IS_WINDOWS:
+        try:
+            os.startfile(uri)
             return True
-    except Exception:
-        pass
+        except OSError:
+            return False
     try:
         subprocess.Popen(
             ["xdg-open", uri],

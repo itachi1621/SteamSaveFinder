@@ -72,6 +72,7 @@ class TransferTargetPath:
     exists: bool
     note: str = ""
     requires_prefix: bool = False
+    already_shared: bool = False
 
 
 @dataclass
@@ -108,11 +109,14 @@ def _dir_size_and_count(path: str) -> tuple[int, int]:
 
 
 def _check_free_space(target_dir: str, needed_bytes: int) -> None:
-    probe = target_dir
-    while probe and probe != "/" and not os.path.exists(probe):
-        probe = os.path.dirname(probe.rstrip("/"))
+    probe = os.path.normpath(os.path.abspath(target_dir))
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
     if not probe or not os.path.exists(probe):
-        probe = "/"
+        return
     try:
         usage = shutil.disk_usage(probe)
     except OSError:
@@ -126,21 +130,24 @@ def _check_free_space(target_dir: str, needed_bytes: int) -> None:
 
 
 def _paths_overlap(a: str, b: str) -> bool:
-    ra = os.path.realpath(a).rstrip("/")
-    rb = os.path.realpath(b).rstrip("/")
+    ra = os.path.normcase(os.path.realpath(a)).rstrip("\\/")
+    rb = os.path.normcase(os.path.realpath(b)).rstrip("\\/")
     if ra == rb:
         return True
-    return ra.startswith(rb + "/") or rb.startswith(ra + "/")
+    return ra.startswith(rb + os.sep) or rb.startswith(ra + os.sep)
 
 
 def _validate_zip_member(member: str, dest_root: str) -> str:
-    """Prevent zip-slip path traversal attacks."""
-    norm = os.path.normpath(member).lstrip("/")
-    if norm.startswith("..") or "/../" in f"/{norm}/":
+    """Prevent zip-slip path traversal attacks on both Windows and POSIX."""
+    clean = member.replace("\\", "/")
+    norm = os.path.normpath(clean).lstrip("\\/")
+    if norm.startswith("..") or os.path.isabs(norm) or re.match(r"^[A-Za-z]:", norm):
         raise SaveOperationError(f"Unsafe path in backup archive: {member}")
     dest = os.path.realpath(os.path.join(dest_root, norm))
     root_real = os.path.realpath(dest_root)
-    if dest != root_real and not dest.startswith(root_real + os.sep):
+    nc_dest = os.path.normcase(dest)
+    nc_root = os.path.normcase(root_real)
+    if nc_dest != nc_root and not nc_dest.startswith(nc_root + os.sep):
         raise SaveOperationError(f"Unsafe target path outside destination: {member}")
     return dest
 
@@ -371,7 +378,9 @@ class BackupManager:
         # Clean up empty parent folder
         parent = os.path.dirname(record.archive_path)
         try:
-            if parent.startswith(self.backup_dir) and parent != self.backup_dir and not os.listdir(parent):
+            nc_p = os.path.normcase(os.path.realpath(parent))
+            nc_b = os.path.normcase(os.path.realpath(self.backup_dir))
+            if nc_p.startswith(nc_b + os.sep) and not os.listdir(parent):
                 os.rmdir(parent)
         except OSError:
             pass
@@ -627,17 +636,23 @@ class SaveTransferManager:
 
         def add(path: str, label: str, note: str = "", requires_prefix: bool = False):
             norm = os.path.normpath(path)
-            key = os.path.realpath(norm) if os.path.exists(norm) else norm
+            key = os.path.normcase(os.path.realpath(norm) if os.path.exists(norm) else norm)
             if key in seen:
                 return
             seen.add(key)
+            shared = _paths_overlap(source_loc.path, norm)
             targets.append(
                 TransferTargetPath(
                     path=norm,
-                    label=label,
+                    label=label + (" (Already shared)" if shared else ""),
                     exists=os.path.isdir(norm),
-                    note=note,
+                    note=(
+                        "Both the non-Steam and Steam versions already save to this exact folder."
+                        if shared
+                        else note
+                    ),
                     requires_prefix=requires_prefix,
+                    already_shared=shared,
                 )
             )
 
@@ -720,6 +735,8 @@ class SaveTransferManager:
                     )
                     break
 
+        # Keep non-shared targets ahead of already-shared targets so transfers default to a valid destination
+        targets.sort(key=lambda t: (1 if t.already_shared else 0))
         return targets
 
     def transfer(
