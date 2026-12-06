@@ -9,6 +9,12 @@ import shlex
 from dataclasses import dataclass, field
 
 from . import vdf
+from .platform_win import (
+    IS_WINDOWS,
+    drive_root_for_path,
+    get_windows_drives,
+    get_windows_steam_roots,
+)
 
 HOME = os.path.expanduser("~")
 STEAMID64_BASE = 76561197960265728
@@ -113,6 +119,8 @@ class Game:
 
     @property
     def category(self) -> str:
+        if self.runtime == "windows":
+            return "Non-Steam · Windows" if self.kind == "shortcut" else "Steam · Windows"
         if self.kind == "shortcut":
             return "Non-Steam · Proton" if self.runtime == "proton" else "Non-Steam · Native"
         return "Steam · Proton" if self.runtime == "proton" else "Steam · Native"
@@ -133,7 +141,9 @@ def _real(p: str) -> str:
 
 
 def read_mounts() -> list[tuple[str, str, str]]:
-    """Returns (device, mountpoint, fstype) from /proc/mounts."""
+    """Returns (device_or_label, mountpoint, fstype) for mounted filesystems/drives."""
+    if IS_WINDOWS:
+        return [(label, root, fs) for root, label, fs in get_windows_drives()]
     out = []
     try:
         with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
@@ -148,8 +158,14 @@ def read_mounts() -> list[tuple[str, str, str]]:
 
 
 def mount_info(path: str, mounts=None) -> tuple[str, str, str]:
-    """Returns (mountpoint, device, fstype) of the filesystem containing path."""
+    """Returns (mountpoint, device_or_label, fstype) of the drive/filesystem containing path."""
     mounts = mounts if mounts is not None else read_mounts()
+    if IS_WINDOWS:
+        drv = drive_root_for_path(os.path.abspath(path))
+        for label, root, fs in mounts:
+            if root.upper() == drv.upper():
+                return (root, label, fs)
+        return (drv, "", "")
     rp = _real(path)
     best = ("/", "", "")
     for dev, mp, fs in mounts:
@@ -201,12 +217,13 @@ class SteamScanner:
     # -- roots / config -----------------------------------------------------------
     def find_roots(self):
         seen, roots = set(), []
-        for cand in STEAM_ROOT_CANDIDATES:
-            p = os.path.expanduser(cand)
+        candidates = get_windows_steam_roots() if IS_WINDOWS else [os.path.expanduser(c) for c in STEAM_ROOT_CANDIDATES]
+        for p in candidates:
             if os.path.isdir(os.path.join(p, "steamapps")) or os.path.isdir(os.path.join(p, "userdata")):
                 rp = _real(p)
-                if rp not in seen:
-                    seen.add(rp)
+                key = os.path.normcase(rp)
+                if key not in seen:
+                    seen.add(key)
                     roots.append(rp)
         self.roots = roots
 
@@ -283,12 +300,13 @@ class SteamScanner:
         path = os.path.expanduser(path.strip())
         if not path:
             return
+        path = os.path.normpath(path)
         # allow pointing at ".../steamapps" directly
-        if os.path.basename(path.rstrip("/")) == "steamapps":
-            path = os.path.dirname(path.rstrip("/"))
+        if os.path.basename(path.rstrip("\\/")).lower() == "steamapps":
+            path = os.path.dirname(path.rstrip("\\/"))
         online = os.path.isdir(os.path.join(path, "steamapps"))
-        key = _real(path) if online else path
-        if online:
+        key = os.path.normcase(_real(path) if online else path)
+        if online and not IS_WINDOWS:
             try:
                 st = os.stat(os.path.join(path, "steamapps"))
                 key = f"{st.st_dev}:{st.st_ino}"
@@ -301,6 +319,34 @@ class SteamScanner:
 
     def _discover_candidates(self) -> list[str]:
         """Look for unregistered Steam libraries on other mounted drives."""
+        names = ("SteamLibrary", "steamlibrary", "Steam", "steam", "SteamGames", "Games", "games")
+        if IS_WINDOWS:
+            bases = {root for _label, root, _fs in self._mounts}
+            found = []
+            for base in bases:
+                cands = [base] + [os.path.join(base, n) for n in names]
+                cands.append(os.path.join(base, "Program Files (x86)", "Steam"))
+                cands.append(os.path.join(base, "Program Files", "Steam"))
+                try:
+                    with os.scandir(base) as it:
+                        for e in it:
+                            if e.is_dir(follow_symlinks=False) and not e.name.startswith(("$", ".")):
+                                if e.name.lower() in ("windows", "system volume information", "$recycle.bin"):
+                                    continue
+                                cands.append(e.path)
+                                for n in names[:2]:
+                                    cands.append(os.path.join(e.path, n))
+                except OSError:
+                    pass
+                for c in cands:
+                    sa = os.path.join(c, "steamapps")
+                    try:
+                        if os.path.isdir(sa) and any(f.startswith("appmanifest_") for f in os.listdir(sa)):
+                            found.append(c)
+                    except OSError:
+                        pass
+            return found
+
         bases = set()
         user = os.environ.get("USER") or os.path.basename(HOME)
         for dev, mp, fs in self._mounts:
@@ -317,7 +363,6 @@ class SteamScanner:
                     bases.add(p)
         bases.add(HOME)
         found = []
-        names = ("SteamLibrary", "steamlibrary", "Steam", "steam", "SteamGames", "Games", "games")
         for base in bases:
             cands = [base] + [os.path.join(base, n) for n in names]
             try:
@@ -459,24 +504,28 @@ class SteamScanner:
                     last_played=_int("LastPlayed"),
                     is_tool=bool(TOOL_NAME_RE.match(name)) or appid in TOOL_APPIDS,
                 )
-                tool = self.compat_mapping.get(str(appid), "")
-                g.compatdata = self.find_compatdata(appid, lib)
-                if is_proton_tool(tool):
-                    g.runtime = "proton"
-                    g.compat_tool = pretty_tool_name(tool, self.custom_tools)
-                elif g.compatdata and os.path.isdir(os.path.join(g.compatdata, "pfx")):
-                    g.runtime = "proton"
-                    g.compat_tool = "Proton (Steam Play default)"
-                    try:
-                        with open(os.path.join(g.compatdata, "version"), encoding="utf-8", errors="replace") as fh:
-                            v = fh.read().strip()
-                        if v:
-                            g.compat_tool = f"Proton (Steam Play default) · prefix {v}"
-                    except OSError:
-                        pass
+                if IS_WINDOWS:
+                    g.runtime = "windows"
+                    g.compat_tool = "Windows"
                 else:
-                    g.runtime = "native"
-                    g.compat_tool = pretty_tool_name(tool, self.custom_tools) if tool else ""
+                    tool = self.compat_mapping.get(str(appid), "")
+                    g.compatdata = self.find_compatdata(appid, lib)
+                    if is_proton_tool(tool):
+                        g.runtime = "proton"
+                        g.compat_tool = pretty_tool_name(tool, self.custom_tools)
+                    elif g.compatdata and os.path.isdir(os.path.join(g.compatdata, "pfx")):
+                        g.runtime = "proton"
+                        g.compat_tool = "Proton (Steam Play default)"
+                        try:
+                            with open(os.path.join(g.compatdata, "version"), encoding="utf-8", errors="replace") as fh:
+                                v = fh.read().strip()
+                            if v:
+                                g.compat_tool = f"Proton (Steam Play default) · prefix {v}"
+                        except OSError:
+                            pass
+                    else:
+                        g.runtime = "native"
+                        g.compat_tool = pretty_tool_name(tool, self.custom_tools) if tool else ""
                 art = self._library_cache_art(appid)
                 art.update(self._grid_art([appid]))  # custom artwork overrides
                 g.art = art
@@ -510,7 +559,7 @@ class SteamScanner:
                 opts = vdf.ci_get(entry, "LaunchOptions", default="")
                 if not name:
                     name = os.path.basename(exe_clean) or f"Shortcut {appid}"
-                display = re.sub(r"\.(exe|bat|sh|x86_64|x86|AppImage)$", "", name, flags=re.IGNORECASE)
+                display = re.sub(r"\.(exe|bat|cmd|lnk|url|sh|x86_64|x86|AppImage)$", "", name, flags=re.IGNORECASE)
                 install = start if start and os.path.isdir(start) else os.path.dirname(exe_clean)
                 last = vdf.ci_get(entry, "LastPlayTime", default=0)
                 g = Game(
@@ -519,7 +568,7 @@ class SteamScanner:
                     name=display or name,
                     exe=exe_clean,
                     install_dir=install if install and os.path.isdir(install) else "",
-                    installdir_name=os.path.basename(install.rstrip("/")) if install else "",
+                    installdir_name=os.path.basename(install.rstrip("\\/")) if install else "",
                     launch_options=opts if isinstance(opts, str) else "",
                     last_played=last if isinstance(last, int) and last > 0 else 0,
                     user_ids=[u.account_id],
@@ -529,26 +578,30 @@ class SteamScanner:
                     mp, dev, fs = mount_info(g.install_dir, self._mounts)
                     g.library = Library(path=g.install_dir, source="shortcut", online=True, mount=mp, device=dev, fstype=fs)
 
-                tool = self.compat_mapping.get(str(appid), "")
-                m = re.search(r"STEAM_COMPAT_DATA_PATH=(\"[^\"]+\"|'[^']+'|\S+)", g.launch_options)
-                if m:
-                    try:
-                        g.compatdata = shlex.split(m.group(1))[0]
-                    except ValueError:
-                        g.compatdata = m.group(1).strip("'\"")
-                if not g.compatdata:
-                    g.compatdata = self.find_compatdata(appid)
-                if is_proton_tool(tool):
-                    g.runtime = "proton"
-                    g.compat_tool = pretty_tool_name(tool, self.custom_tools)
-                elif g.prefix:
-                    g.runtime = "proton"
-                    g.compat_tool = "Proton"
-                elif re.search(r"\.(exe|bat|msi|lnk)$", exe_clean, re.IGNORECASE):
-                    g.runtime = "proton"
-                    g.compat_tool = "Proton (not yet launched)"
+                if IS_WINDOWS:
+                    g.runtime = "windows"
+                    g.compat_tool = "Windows"
                 else:
-                    g.runtime = "native"
+                    tool = self.compat_mapping.get(str(appid), "")
+                    m = re.search(r"STEAM_COMPAT_DATA_PATH=(\"[^\"]+\"|'[^']+'|\S+)", g.launch_options)
+                    if m:
+                        try:
+                            g.compatdata = shlex.split(m.group(1))[0]
+                        except ValueError:
+                            g.compatdata = m.group(1).strip("'\"")
+                    if not g.compatdata:
+                        g.compatdata = self.find_compatdata(appid)
+                    if is_proton_tool(tool):
+                        g.runtime = "proton"
+                        g.compat_tool = pretty_tool_name(tool, self.custom_tools)
+                    elif g.prefix:
+                        g.runtime = "proton"
+                        g.compat_tool = "Proton"
+                    elif re.search(r"\.(exe|bat|msi|lnk)$", exe_clean, re.IGNORECASE):
+                        g.runtime = "proton"
+                        g.compat_tool = "Proton (not yet launched)"
+                    else:
+                        g.runtime = "native"
 
                 g.art = self._grid_art([appid, g.gameid64])
                 games[appid] = g

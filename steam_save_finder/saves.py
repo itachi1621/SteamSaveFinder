@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, field
 
 from .manifest import Manifest, normalize, normalize_loose
+from .platform_win import IS_WINDOWS, get_known_folder
 from .steam import HOME, Game, SteamScanner
 
 GLOB_CHARS = set("*?[")
@@ -145,19 +146,38 @@ def _listdir(path: str):
 
 
 def ci_glob(pattern: str, limit: int = 300) -> list[str]:
-    """Case-insensitive glob supporting * ? [] and ** (Windows paths in prefixes vary in case)."""
-    if not pattern.startswith("/"):
+    """Case-insensitive glob supporting * ? [] and ** on both Windows (C:\\...) and POSIX (/...) paths."""
+    if not pattern:
         return []
-    parts = [p for p in pattern.split("/") if p]
-    current = ["/"]
+    p = pattern.replace("\\", "/")
+    m_drv = re.match(r"^([A-Za-z]:)/(.*)$", p)
+    if m_drv:
+        root = m_drv.group(1) + os.sep
+        rest = m_drv.group(2)
+    elif p.startswith("//"):
+        # UNC share: //server/share/...
+        unc_parts = [x for x in p[2:].split("/") if x]
+        if len(unc_parts) < 2:
+            return []
+        root = os.sep * 2 + unc_parts[0] + os.sep + unc_parts[1] + os.sep
+        rest = "/".join(unc_parts[2:])
+    elif p.startswith("/"):
+        root = "/"
+        rest = p[1:]
+    else:
+        return []
+
+    parts = [x for x in rest.split("/") if x]
+    current = [root]
     for idx, part in enumerate(parts):
         nxt = []
         seen = set()
 
-        def add(p):
-            if p not in seen:
-                seen.add(p)
-                nxt.append(p)
+        def add(path_val):
+            key = os.path.normcase(path_val)
+            if key not in seen:
+                seen.add(key)
+                nxt.append(path_val)
 
         last = idx == len(parts) - 1
         for base in current:
@@ -292,18 +312,30 @@ class SaveResolver:
         }
         if game.install_dir:
             ph["<base>"] = [game.install_dir]
-            ph["<game>"] = [game.installdir_name or os.path.basename(game.install_dir)]
+            ph["<game>"] = [game.installdir_name or os.path.basename(game.install_dir.rstrip("\\/"))]
             roots = []
             if game.kind == "steam" and game.library:
                 roots.append(os.path.join(game.library.steamapps, "common"))
                 roots.append(game.library.path)
             else:
-                roots.append(os.path.dirname(game.install_dir.rstrip("/")))
+                roots.append(os.path.dirname(game.install_dir.rstrip("\\/")))
             ph["<root>"] = roots + list(self.scanner.roots)
         else:
             ph["<root>"] = list(self.scanner.roots)
         pfx = game.prefix
-        if game.runtime == "proton" and pfx:
+        if game.runtime == "windows":
+            ph.update({
+                "<home>": [HOME],
+                "<osUserName>": [getpass.getuser()],
+                "<winAppData>": [get_known_folder("roaming_appdata")],
+                "<winLocalAppData>": [get_known_folder("local_appdata")],
+                "<winLocalAppDataLow>": [get_known_folder("local_appdata_low")],
+                "<winDocuments>": [get_known_folder("documents")],
+                "<winPublic>": [get_known_folder("public")],
+                "<winProgramData>": [get_known_folder("program_data")],
+                "<winDir>": [os.environ.get("WINDIR") or r"C:\Windows"],
+            })
+        elif game.runtime == "proton" and pfx:
             c = os.path.join(pfx, "drive_c")
             u = os.path.join(c, "users", "steamuser")
             ph.update({
@@ -334,10 +366,14 @@ class SaveResolver:
             if not vals:
                 return []
             results = [r.replace(key, v) for r in results for v in vals]
-        # normalise Windows separators, ".." and duplicate slashes
+        # normalise separators, ".." and duplicate slashes while preserving drive / UNC prefixes
         out = []
         for r in results:
-            r = os.path.normpath(re.sub(r"/+", "/", r.replace("\\", "/")))
+            if r.startswith("\\\\") or r.startswith("//"):
+                rest = re.sub(r"/+", "/", r[2:].replace("\\", "/"))
+                r = os.path.normpath("//" + rest)
+            else:
+                r = os.path.normpath(re.sub(r"/+", "/", r.replace("\\", "/")))
             if r not in out:
                 out.append(r)
         return out
@@ -345,7 +381,7 @@ class SaveResolver:
     def _applies(self, game: Game, when: list) -> bool:
         if not when:
             return True
-        target = "windows" if game.runtime == "proton" else "linux"
+        target = "windows" if game.runtime in ("proton", "windows") else "linux"
         for os_, store in when:
             if os_ and os_ != target:
                 continue
@@ -388,7 +424,8 @@ class SaveResolver:
         return locs
 
     def _location_from_pattern(self, concrete: str, original: str, tags: set) -> SaveLocation | None:
-        parts = concrete.split("/")
+        norm_slash = concrete.replace("\\", "/")
+        parts = norm_slash.split("/")
         gi = next((i for i, p in enumerate(parts) if _has_glob(p)), None)
         if gi is None:
             hit = ci_resolve(concrete)
@@ -403,7 +440,9 @@ class SaveResolver:
             return SaveLocation(path=path, source="manifest", tags=tags, matched=False, pattern=original)
 
         anchor_raw = "/".join(parts[:gi]) or "/"
-        anchor = ci_resolve(anchor_raw) or anchor_raw
+        if re.match(r"^[A-Za-z]:$", anchor_raw):
+            anchor_raw += "/"
+        anchor = ci_resolve(anchor_raw) or os.path.normpath(anchor_raw)
         matches = ci_glob(concrete)
         if matches:
             folders = [m if os.path.isdir(m) else os.path.dirname(m) for m in matches]
@@ -411,7 +450,7 @@ class SaveResolver:
                 common = os.path.commonpath(folders)
             except ValueError:
                 common = anchor
-            if not common.startswith(anchor):
+            if not os.path.normcase(common).startswith(os.path.normcase(anchor.rstrip("\\/"))):
                 common = anchor
             highlight = matches[0] if len(matches) == 1 and not os.path.isdir(matches[0]) else ""
             loc = SaveLocation(path=common, source="manifest", tags=tags, matched=True, pattern=original,
@@ -450,10 +489,47 @@ class SaveResolver:
         return locs
 
     def emulator_locations(self, game: Game, detected: int) -> list[SaveLocation]:
+        locs = []
+        if game.runtime == "windows":
+            # On Windows all games share %APPDATA% / Public Documents, so filter to this game's App ID(s)
+            wanted = {str(game.appid)}
+            if detected:
+                wanted.add(str(detected))
+            roaming = get_known_folder("roaming_appdata")
+            local = get_known_folder("local_appdata")
+            docs = get_known_folder("documents")
+            pub_docs = get_known_folder("public_documents")
+            bases = [
+                os.path.join(roaming, "GSE Saves"),
+                os.path.join(roaming, "Goldberg SteamEmu Saves"),
+                os.path.join(roaming, "Goldberg UplayEmu Saves"),
+                os.path.join(roaming, "SmartSteamEmu"),
+                os.path.join(roaming, "CreamAPI"),
+                os.path.join(roaming, "EMPRESS"),
+                os.path.join(roaming, "Steam", "CODEX"),
+                os.path.join(local, "SKIDROW"),
+                os.path.join(docs, "CPY_SAVES"),
+                os.path.join(pub_docs, "Steam", "CODEX"),
+                os.path.join(pub_docs, "Steam", "RUNE"),
+                os.path.join(pub_docs, "OnlineFix"),
+                os.path.join(pub_docs, "EMPRESS"),
+            ]
+            for base in bases:
+                if not base or not os.path.isdir(base):
+                    continue
+                for e in _listdir(base):
+                    if not e.is_dir() or e.name not in wanted:
+                        continue
+                    note = os.path.basename(base)
+                    nm = self.manifest.name_for_steam_id(int(e.name)) if e.name.isdigit() else ""
+                    note += f" · app {e.name}" + (f" ({nm})" if nm else "")
+                    locs.append(SaveLocation(path=e.path, source="emulator", tags={"save"},
+                                             matched=_non_empty(e.path), note=note))
+            return locs
+
         pfx = game.prefix
         if not pfx:
             return []
-        locs = []
         c = os.path.join(pfx, "drive_c")
         bases = [os.path.join(c, "users", "steamuser", r) for r in EMULATOR_DIRS]
         bases += [os.path.join(c, "users", "Public", r) for r in PUBLIC_EMULATOR_DIRS]
@@ -512,6 +588,70 @@ class SaveResolver:
         scan("../../ProgramData")
         return [SaveLocation(path=_refine(os.path.normpath(p)), source="prefix", tags={"save"}, matched=True)
                 for p in found]
+
+    def windows_locations(self, game: Game, extra_names: list[str]) -> list[SaveLocation]:
+        """Heuristic name-matched save search across real Windows user folders."""
+        names = [n for n in [game.name, game.installdir_name] + extra_names if n]
+        keys = {k for n in names for k in (normalize(n), normalize_loose(n)) if len(k) >= 3}
+        if not keys:
+            return []
+
+        roaming = get_known_folder("roaming_appdata")
+        local = get_known_folder("local_appdata")
+        local_low = get_known_folder("local_appdata_low")
+        docs = get_known_folder("documents")
+        saved_games = get_known_folder("saved_games")
+        pub_docs = get_known_folder("public_documents")
+        prog_data = get_known_folder("program_data")
+
+        cands = []
+        for base in (
+            roaming,
+            local,
+            docs,
+            os.path.join(docs, "My Games"),
+            saved_games,
+            os.path.join(roaming, "RenPy"),
+            os.path.join(roaming, "Godot", "app_userdata"),
+            pub_docs,
+            prog_data,
+        ):
+            if base and os.path.isdir(base):
+                cands += [e for e in _listdir(base) if e.is_dir()]
+
+        # Unity & studio-nested folders (depth 2 inside LocalLow and My Games)
+        for parent in (local_low, os.path.join(docs, "My Games")):
+            if not parent or not os.path.isdir(parent):
+                continue
+            for studio in _listdir(parent):
+                if not studio.is_dir() or studio.name.lower() in PREFIX_EXCLUDE:
+                    continue
+                cands.append(studio)
+                for sub in _listdir(studio.path):
+                    if sub.is_dir() and sub.name.lower() not in PREFIX_EXCLUDE:
+                        cands.append(sub)
+
+        locs = []
+        for e in cands:
+            if e.name.lower() in PREFIX_EXCLUDE or e.name.startswith("."):
+                continue
+            fk = normalize(e.name)
+            if len(fk) < 3:
+                continue
+            ok = False
+            for k in keys:
+                if fk == k:
+                    ok = True
+                elif min(len(fk), len(k)) >= 5 and (fk in k or k in fk) and min(len(fk), len(k)) / max(len(fk), len(k)) >= 0.5:
+                    ok = True
+                elif len(fk) >= 6 and difflib.SequenceMatcher(None, fk, k).ratio() >= 0.88:
+                    ok = True
+                if ok:
+                    break
+            if ok and _non_empty(e.path):
+                locs.append(SaveLocation(path=_refine(e.path), source="native", tags={"save"}, matched=True,
+                                         note=f"Folder name matches “{game.name}”"))
+        return locs
 
     def native_locations(self, game: Game, extra_names: list[str]) -> list[SaveLocation]:
         names = [n for n in [game.name, game.installdir_name] + extra_names if n]
@@ -613,6 +753,8 @@ class SaveResolver:
         locs += self.emulator_locations(game, detected)
         if game.runtime == "proton":
             locs += self.prefix_locations(game)
+        elif game.runtime == "windows":
+            locs += self.windows_locations(game, [mname] if mname else [])
         else:
             locs += self.native_locations(game, [mname] if mname else [])
         locs += self.gamedir_locations(game)
@@ -620,8 +762,8 @@ class SaveResolver:
         # merge duplicates (same folder) keeping the most confident source
         merged: dict[str, SaveLocation] = {}
         for loc in locs:
-            key = os.path.realpath(loc.path) if os.path.exists(loc.path) else loc.path
-            key = key.rstrip("/")
+            key = os.path.realpath(loc.path) if os.path.exists(loc.path) else os.path.normpath(loc.path)
+            key = os.path.normcase(key.rstrip("\\/"))
             cur = merged.get(key)
             if cur is None:
                 merged[key] = loc
@@ -636,14 +778,18 @@ class SaveResolver:
 
         # drop un-matched entries that are parents of a matched one (noise)
         final = list(merged.values())
-        matched_paths = [l.path for l in final if l.matched]
-        final = [l for l in final if l.matched or not any(m.startswith(l.path.rstrip("/") + "/") for m in matched_paths)]
+        matched_paths = [os.path.normcase(l.path.rstrip("\\/")) for l in final if l.matched]
+        final = [
+            l for l in final
+            if l.matched or not any(m.startswith(os.path.normcase(l.path.rstrip("\\/")) + os.sep) for m in matched_paths)
+        ]
         # drop un-matched locations that are just generic roots (e.g. the install folder itself)
-        final = [l for l in final if l.matched or l.path.rstrip("/") not in {game.install_dir.rstrip("/"), HOME}]
+        generic_roots = {os.path.normcase(game.install_dir.rstrip("\\/")), os.path.normcase(HOME.rstrip("\\/"))}
+        final = [l for l in final if l.matched or os.path.normcase(l.path.rstrip("\\/")) not in generic_roots]
 
-        gdir = game.install_dir.rstrip("/") + "/" if game.install_dir else None
+        gdir = os.path.normcase(game.install_dir.rstrip("\\/")) + os.sep if game.install_dir else None
         for loc in final:
-            if gdir and (loc.path + "/").startswith(gdir):
+            if gdir and (os.path.normcase(loc.path.rstrip("\\/")) + os.sep).startswith(gdir):
                 loc.in_game_dir = True
             if loc.folder_exists and not loc.stats_done:
                 loc.modified, loc.size, loc.files = folder_stats(loc.path)
@@ -681,12 +827,13 @@ def _shortcut_name_candidates(game: Game) -> list[str]:
     cands = [game.name]
     path = game.install_dir or (os.path.dirname(game.exe) if game.exe else "")
     for _ in range(4):
-        if not path or path == "/":
+        cleaned = path.rstrip("\\/")
+        if not cleaned or cleaned == os.path.dirname(cleaned):
             break
-        base = os.path.basename(path.rstrip("/"))
+        base = os.path.basename(cleaned)
         if base.lower() not in GENERIC_DIR_NAMES:
             cands.append(base)
-        path = os.path.dirname(path.rstrip("/"))
+        path = os.path.dirname(cleaned)
     if game.exe:
         cands.append(os.path.splitext(os.path.basename(game.exe))[0])
     out = []

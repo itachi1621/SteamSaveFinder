@@ -1,4 +1,4 @@
-"""Persistent user configuration for Steam Save Finder."""
+"""Persistent user configuration for Steam Save Finder (Windows & Linux compatible)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,9 @@ import json
 import os
 from dataclasses import dataclass, field
 
-CONFIG_DIR = os.path.join(
-    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
-    "steam-save-finder",
-)
+from .platform_win import get_app_dirs
+
+CONFIG_DIR, _CACHE_DIR, DEFAULT_BACKUP_DIR = get_app_dirs()
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 
 
@@ -26,11 +25,7 @@ class Config:
     def effective_backup_dir(self) -> str:
         if self.backup_dir and self.backup_dir.strip():
             return os.path.expanduser(self.backup_dir.strip())
-        return os.path.join(
-            os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
-            "steam-save-finder",
-            "backups",
-        )
+        return DEFAULT_BACKUP_DIR
 
     @classmethod
     def load(cls) -> "Config":

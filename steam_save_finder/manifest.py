@@ -15,8 +15,10 @@ import time
 import urllib.error
 import urllib.request
 
+from .platform_win import get_app_dirs
+
 MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
-CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "steam-save-finder")
+_CONFIG_DIR, CACHE_DIR, _BACKUP_DIR = get_app_dirs()
 CACHE_FILE = os.path.join(CACHE_DIR, "manifest.json")
 CACHE_VERSION = 2
 MAX_AGE = 7 * 24 * 3600
@@ -93,7 +95,7 @@ class Manifest:
         try:
             import yaml  # noqa
         except ImportError:
-            self.error = "PyYAML is not installed (sudo apt install python3-yaml)"
+            self.error = "PyYAML is not installed (run: pip install PyYAML)"
             return False
 
         def report(frac, text):

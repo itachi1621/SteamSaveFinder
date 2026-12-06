@@ -5,6 +5,7 @@ __pycache__/
 dist/
 build/
 .venv/
+.venv-win/
 venv/
 .pytest_cache/
 .mypy_cache/
