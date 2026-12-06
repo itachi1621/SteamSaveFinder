@@ -121,6 +121,8 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## License
+## Credits & License
+
+Created by **itachi1621**.
 
 Released under the [MIT License](LICENSE).

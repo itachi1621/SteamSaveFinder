@@ -14,7 +14,7 @@ gi.require_version("GdkPixbuf", "2.0")
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
-from . import APP_ID, APP_NAME, VERSION
+from . import APP_ID, APP_NAME, AUTHOR, VERSION
 from .backup import BackupManager, SaveTransferManager
 from .config import Config
 from .desktop import format_bytes, format_timestamp, open_in_file_manager, open_uri, pretty_path
@@ -1565,10 +1565,14 @@ class MainWindow(Adw.ApplicationWindow):
         about = Adw.AboutDialog(
             application_name=APP_NAME,
             application_icon=APP_ID,
+            developer_name=AUTHOR,
+            developers=[AUTHOR],
+            copyright=f"© 2026 {AUTHOR}",
             version=VERSION,
             comments=(
                 "Browse installed Steam and non-Steam games across all drives, inspect their "
-                "App IDs and Proton/Native runtime, and jump straight to their save files."
+                "App IDs and Proton/Native runtime, jump straight to save files, manage backups, "
+                "and transfer saves from non-Steam to Steam versions."
             ),
             license_type=Gtk.License.MIT_X11,
         )
