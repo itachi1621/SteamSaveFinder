@@ -33,12 +33,21 @@ from . import APP_NAME, VERSION
 from .backup import BackupManager, SaveTransferManager
 from .config import Config
 from .desktop import format_bytes, format_timestamp, open_in_file_manager, open_uri, pretty_path
-from .dialogs_qt import AboutDialog, BackupRestoreDialog, LibrariesDialog, TransferDialog
+from .dialogs_qt import (
+    AboutDialog,
+    BackupRestoreDialog,
+    GoogleDriveDialog,
+    LibrariesDialog,
+    TransferDialog,
+    UpdateDialog,
+)
+from .gdrive import GoogleDriveClient
 from .manifest import Manifest
 from .platform_win import IS_WINDOWS, system_drive_root
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport, SaveResolver
 from .steam import Game, SteamScanner
 from .theme_qt import GRADIENT_COLORS, STYLESHEET
+from .updater import UpdateInfo, apply_git_update, check_for_updates
 
 
 def _monogram(name: str) -> str:
@@ -250,6 +259,7 @@ class MainWindow(QMainWindow):
     _detail_resolved = Signal(int, object, object)
     _quick_jump_done = Signal(object, object)
     _import_resolved = Signal(object, object, object)
+    _update_found = Signal(object, bool)
 
     def __init__(self, app_icon: QIcon):
         super().__init__()
@@ -266,6 +276,7 @@ class MainWindow(QMainWindow):
         self.resolver = SaveResolver(self.scanner, self.manifest)
         self.backups = BackupManager(self.config.effective_backup_dir)
         self.transfers = SaveTransferManager(self.scanner, self.resolver, self.backups)
+        self.gdrive = GoogleDriveClient(self.config.gdrive_client_id, self.config.gdrive_client_secret)
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssf-qt")
 
         self._all_games: list[Game] = []
@@ -286,6 +297,7 @@ class MainWindow(QMainWindow):
         self._detail_resolved.connect(self._on_detail_resolved)
         self._quick_jump_done.connect(self._on_quick_jump_resolved)
         self._import_resolved.connect(self._on_import_resolved)
+        self._update_found.connect(self._on_update_found)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -350,7 +362,15 @@ class MainWindow(QMainWindow):
         act_bk.triggered.connect(self._open_backups_root)
         menu.addAction(act_bk)
 
+        act_gd = QAction("Google Drive Sync...", self)
+        act_gd.triggered.connect(self._open_gdrive_dialog)
+        menu.addAction(act_gd)
+
         menu.addSeparator()
+        act_up = QAction("Check for Updates...", self)
+        act_up.triggered.connect(lambda: self._open_update_dialog())
+        menu.addAction(act_up)
+
         act_about = QAction(f"About {APP_NAME}", self)
         act_about.triggered.connect(self._show_about)
         menu.addAction(act_about)
@@ -498,6 +518,33 @@ class MainWindow(QMainWindow):
             on_done()
         if check_manifest and self.manifest.stale:
             self.update_manifest(force=False)
+        if check_manifest and self.config.auto_check_updates:
+            self._check_updates_background()
+
+    def _check_updates_background(self):
+        def worker():
+            try:
+                info = check_for_updates()
+            except Exception:
+                return
+            if not info.available:
+                return
+            if self.config.auto_pull_updates and info.mode == "git":
+                try:
+                    apply_git_update(info)
+                    self._update_found.emit(info, True)
+                    return
+                except Exception:
+                    pass
+            self._update_found.emit(info, False)
+
+        self._pool.submit(worker)
+
+    def _on_update_found(self, info: UpdateInfo, auto_pulled: bool):
+        if auto_pulled:
+            self.toast(f"Auto-pulled update ({info.latest_version}). Restart app to apply.")
+            return
+        self.toast(f"Update available ({info.latest_version}) - open Menu > Check for Updates")
 
     def update_manifest(self, force: bool = False):
         if self._updating_manifest:
@@ -1180,6 +1227,12 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------------- dialogs & utils
     def _open_drives_dialog(self):
         LibrariesDialog(self).exec()
+
+    def _open_gdrive_dialog(self):
+        GoogleDriveDialog(self).exec()
+
+    def _open_update_dialog(self, info: UpdateInfo | None = None):
+        UpdateDialog(self, initial_info=info).exec()
 
     def _open_backup_dialog(self, game: Game, report: SaveReport):
         BackupRestoreDialog(self, game, report).exec()

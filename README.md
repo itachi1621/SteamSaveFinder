@@ -25,10 +25,15 @@
 - Detects **Steam Cloud** (`userdata\<account>\<appid>\remote`), **Steam emulator** saves (`GSE Saves`, `Goldberg SteamEmu Saves`, `RUNE`, `CODEX`, `OnlineFix`, `EMPRESS`, etc., filtered to each game's App ID), heuristic name/studio folders, and in-game save directories.
 - Opens folders directly in **Windows File Explorer** — and highlights exact save files with `explorer /select,<file>`.
 
-### Save Backup & Restore
+### Save Backup & Restore (Local + Optional Google Drive)
 - **Verified `.zip` Snapshots**: Back up selected save folders into integrity-checked `.zip` archives with full restore metadata (`backup_manifest.json`) and optional labels.
 - **Safe Restores**: Restore in **Merge / Overwrite** or **Clean Replace** mode, with an **automatic safety backup** taken before overwriting existing files by default.
+- **Optional Google Drive Cloud Sync**: Connect your Google account using a Desktop OAuth `credentials.json` (least-privilege `drive.file` scope) to upload backups to a dedicated `SteamSaveFinder Backups` folder, auto-upload new backups, download cloud backups locally, or download and restore directly.
 - Stored in `%LOCALAPPDATA%\SteamSaveFinder\backups` by default (changeable to any drive/folder).
+
+### Built-in Updater
+- Automatically checks GitHub on startup for new commits (git installs) or newer GitHub Releases (standalone `SteamSaveFinder.exe`).
+- Supports one-click **Pull Update & Restart** (or optional auto-pull on git installs), and automatic SHA-256 verified `.exe` self-update for standalone Windows builds.
 
 ### Non-Steam → Steam Save Transfer
 - Automatically detects matching Non-Steam ↔ Steam game pairs (and also lets you pick any installed Steam game manually).
@@ -101,6 +106,8 @@ SteamSaveFinder/
 │   ├── steam.py                      # Multi-drive Steam & non-Steam scanner
 │   ├── saves.py                      # Cross-platform save location resolver
 │   ├── backup.py                     # Backup, restore & Non-Steam -> Steam transfer engine
+│   ├── gdrive.py                     # Optional Google Drive OAuth 2.0 + Drive API v3 client
+│   ├── updater.py                    # Git auto-pull & standalone .exe release updater
 │   ├── manifest.py                   # Ludusavi / PCGamingWiki manifest downloader & cache
 │   ├── vdf.py                        # Valve text VDF/ACF & binary shortcuts.vdf parsers
 │   ├── config.py                     # Persistent user preferences (%APPDATA%)

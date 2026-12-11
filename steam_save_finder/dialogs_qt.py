@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -30,10 +32,18 @@ from .backup import (
     SaveOperationError,
     TransferTargetPath,
 )
-from .desktop import format_bytes, format_timestamp, pretty_path
+from .desktop import format_bytes, format_timestamp, open_uri, pretty_path
+from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
 from .platform_win import IS_WINDOWS, system_drive_root
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport
 from .steam import Game
+from .updater import (
+    UpdateInfo,
+    apply_git_update,
+    apply_windows_exe_update,
+    check_for_updates,
+    restart_app,
+)
 
 
 def _badge(text: str, kind: str = "neutral") -> QLabel:
@@ -219,6 +229,10 @@ class LibrariesDialog(QDialog):
 class BackupRestoreDialog(QDialog):
     _backup_finished = Signal(object, object)
     _restore_finished = Signal(object, object)
+    _cloud_listed = Signal(object, object)
+    _cloud_uploaded = Signal(object, object)
+    _cloud_downloaded = Signal(object, bool, object)
+    _cloud_deleted = Signal(object)
 
     def __init__(self, window, game: Game, report: SaveReport):
         super().__init__(window)
@@ -233,6 +247,10 @@ class BackupRestoreDialog(QDialog):
 
         self._backup_finished.connect(self._on_create_done)
         self._restore_finished.connect(self._on_restore_done)
+        self._cloud_listed.connect(self._on_cloud_listed)
+        self._cloud_uploaded.connect(self._on_upload_done)
+        self._cloud_downloaded.connect(self._on_download_done)
+        self._cloud_deleted.connect(self._on_delete_cloud_done)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -312,6 +330,32 @@ class BackupRestoreDialog(QDialog):
         l_lay.addLayout(self._backups_box)
         body_lay.addWidget(list_card)
 
+        # ---- Google Drive Cloud Backups Card ----
+        cloud_card = QFrame()
+        cloud_card.setProperty("card", True)
+        cl_lay = QVBoxLayout(cloud_card)
+        cl_lay.setContentsMargins(16, 14, 16, 14)
+        cl_lay.setSpacing(10)
+
+        cl_hdr = QHBoxLayout()
+        cl_title = QLabel("Google Drive Cloud Backups (Optional)")
+        cl_title.setProperty("heading", True)
+        cl_hdr.addWidget(cl_title, 1)
+
+        self._cloud_ref_btn = QPushButton("Refresh")
+        self._cloud_ref_btn.clicked.connect(self._refresh_cloud_backups)
+        cl_hdr.addWidget(self._cloud_ref_btn)
+
+        gd_btn = QPushButton("Google Drive Setup")
+        gd_btn.clicked.connect(self._open_gdrive_setup)
+        cl_hdr.addWidget(gd_btn)
+        cl_lay.addLayout(cl_hdr)
+
+        self._cloud_box = QVBoxLayout()
+        self._cloud_box.setSpacing(8)
+        cl_lay.addLayout(self._cloud_box)
+        body_lay.addWidget(cloud_card)
+
         # ---- Storage Card ----
         st_card = QFrame()
         st_card.setProperty("card", True)
@@ -345,6 +389,7 @@ class BackupRestoreDialog(QDialog):
         root.addLayout(foot)
 
         self._refresh_backups()
+        self._refresh_cloud_backups()
 
     def _refresh_backups(self):
         _clear_layout(self._backups_box)
@@ -392,6 +437,12 @@ class BackupRestoreDialog(QDialog):
             rst.clicked.connect(lambda _c=False, r=rec: self._confirm_restore(r))
             row.addWidget(rst)
 
+            if self._win.gdrive.is_signed_in:
+                up = QPushButton("Upload")
+                up.setToolTip("Upload this backup to Google Drive")
+                up.clicked.connect(lambda _c=False, r=rec: self._upload_to_drive(r))
+                row.addWidget(up)
+
             shw = QPushButton("Show")
             shw.clicked.connect(
                 lambda _c=False, p=rec.archive_path: self._win.open_folder(os.path.dirname(p), p)
@@ -436,6 +487,8 @@ class BackupRestoreDialog(QDialog):
         self._note_edit.clear()
         self._refresh_backups()
         self._win.toast(f"Backed up {rec.total_files:,} file(s) ({format_bytes(rec.archive_size)})")
+        if self._win.gdrive.is_signed_in and self._win.config.gdrive_auto_upload:
+            self._upload_to_drive(rec, silent_start=True)
 
     def _confirm_restore(self, rec: BackupRecord):
         if self._busy:
@@ -553,6 +606,161 @@ class BackupRestoreDialog(QDialog):
         self._win.set_backup_dir(folder)
         self._dir_lbl.setText(pretty_path(self._win.config.effective_backup_dir))
         self._refresh_backups()
+
+    # ---- Google Drive cloud backup helpers ----
+    def _open_gdrive_setup(self):
+        GoogleDriveDialog(self._win).exec()
+        self._refresh_backups()
+        self._refresh_cloud_backups()
+
+    def _refresh_cloud_backups(self):
+        _clear_layout(self._cloud_box)
+        if not self._win.gdrive.is_signed_in:
+            self._cloud_ref_btn.setVisible(False)
+            lbl = QLabel("Google Drive not connected. Click Google Drive Setup to link an account.")
+            lbl.setProperty("dim", True)
+            lbl.setWordWrap(True)
+            self._cloud_box.addWidget(lbl)
+            return
+
+        self._cloud_ref_btn.setVisible(True)
+        loading = QLabel("Loading Google Drive backups...")
+        loading.setProperty("dim", True)
+        self._cloud_box.addWidget(loading)
+
+        def worker():
+            try:
+                recs = self._win.gdrive.list_backups(self._game)
+                self._cloud_listed.emit(recs, None)
+            except Exception as exc:
+                self._cloud_listed.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cloud_listed(self, recs: list[CloudBackupRecord] | None, err: Exception | None):
+        _clear_layout(self._cloud_box)
+        if err:
+            lbl = QLabel(f"Could not load Google Drive backups: {err}")
+            lbl.setProperty("dim", True)
+            lbl.setWordWrap(True)
+            self._cloud_box.addWidget(lbl)
+            return
+        if not recs:
+            acct = self._win.gdrive.user_email or "connected account"
+            lbl = QLabel(f"No cloud backups for this game yet (signed in as {acct}).")
+            lbl.setProperty("dim", True)
+            lbl.setWordWrap(True)
+            self._cloud_box.addWidget(lbl)
+            return
+
+        for crec in recs:
+            row_frame = QFrame()
+            row_frame.setStyleSheet("QFrame { background-color: #1c1e26; border: 1px solid #2e3140; border-radius: 8px; }")
+            row = QHBoxLayout(row_frame)
+            row.setContentsMargins(12, 10, 12, 10)
+            row.setSpacing(8)
+
+            info = QVBoxLayout()
+            t_parts = [format_timestamp(crec.created_at) if crec.created_at else crec.name]
+            if crec.note:
+                t_parts.append(crec.note)
+            t_lbl = QLabel(" - ".join(t_parts))
+            t_lbl.setStyleSheet("font-weight: 600; border: none; background: transparent;")
+            info.addWidget(t_lbl)
+
+            s_parts = [f"{format_bytes(crec.size)} zipped"]
+            if crec.total_files:
+                s_parts.insert(0, f"{crec.total_files:,} file{'s' if crec.total_files != 1 else ''}")
+            sub = QLabel(" · ".join(s_parts))
+            sub.setProperty("dim", True)
+            sub.setStyleSheet("border: none; background: transparent;")
+            info.addWidget(sub)
+            row.addLayout(info, 1)
+
+            rst = QPushButton("Restore")
+            rst.setProperty("primary", True)
+            rst.clicked.connect(lambda _c=False, r=crec: self._download_cloud(r, then_restore=True))
+            row.addWidget(rst)
+
+            dl = QPushButton("Download")
+            dl.clicked.connect(lambda _c=False, r=crec: self._download_cloud(r, then_restore=False))
+            row.addWidget(dl)
+
+            dlt = QPushButton("Delete")
+            dlt.setProperty("danger", True)
+            dlt.clicked.connect(lambda _c=False, r=crec: self._confirm_delete_cloud(r))
+            row.addWidget(dlt)
+
+            self._cloud_box.addWidget(row_frame)
+
+    def _upload_to_drive(self, rec: BackupRecord, silent_start: bool = False):
+        if not silent_start:
+            self._win.toast(f"Uploading {rec.id} to Google Drive...")
+
+        def worker():
+            try:
+                crec = self._win.gdrive.upload_backup(rec)
+                self._cloud_uploaded.emit(crec, None)
+            except Exception as exc:
+                self._cloud_uploaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_upload_done(self, crec: CloudBackupRecord | None, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Google Drive Upload Failed", str(err))
+            return
+        self._win.toast(f"Uploaded {crec.name} to Google Drive")
+        self._refresh_cloud_backups()
+
+    def _download_cloud(self, crec: CloudBackupRecord, then_restore: bool):
+        self._win.toast(f"Downloading {crec.name} from Google Drive...")
+
+        def worker():
+            try:
+                local_rec = self._win.gdrive.download_backup(crec, self._win.backups, self._game)
+                self._cloud_downloaded.emit(local_rec, then_restore, None)
+            except Exception as exc:
+                self._cloud_downloaded.emit(None, then_restore, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_download_done(self, local_rec: BackupRecord | None, then_restore: bool, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Google Drive Download Failed", str(err))
+            return
+        self._refresh_backups()
+        if then_restore:
+            self._confirm_restore(local_rec)
+        else:
+            self._win.toast(f"Downloaded {local_rec.id} to local backups")
+
+    def _confirm_delete_cloud(self, crec: CloudBackupRecord):
+        ans = QMessageBox.question(
+            self,
+            "Delete Cloud Backup?",
+            f"Permanently delete {crec.name} from Google Drive? (Local backups will not be affected.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        def worker():
+            try:
+                self._win.gdrive.delete_backup(crec.file_id)
+                self._cloud_deleted.emit(None)
+            except Exception as exc:
+                self._cloud_deleted.emit(exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_delete_cloud_done(self, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Delete Failed", str(err))
+            return
+        self._win.toast("Deleted cloud backup from Google Drive")
+        self._refresh_cloud_backups()
 
 
 # --------------------------------------------------- Non-Steam -> Steam Transfer
@@ -928,3 +1136,402 @@ class AboutDialog(QDialog):
         ok.setProperty("primary", True)
         ok.clicked.connect(self.accept)
         lay.addWidget(ok, 0, Qt.AlignmentFlag.AlignCenter)
+
+
+# ------------------------------------------------------- Google Drive Settings
+
+
+class GoogleDriveDialog(QDialog):
+    _signin_finished = Signal(str, object)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._win = window
+        self._busy = False
+        self.setWindowTitle("Google Drive Cloud Sync")
+        self.resize(620, 560)
+        self._signin_finished.connect(self._on_signin_done)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # Account card
+        acct = QFrame()
+        acct.setProperty("card", True)
+        a_lay = QVBoxLayout(acct)
+        a_lay.setContentsMargins(16, 14, 16, 14)
+        a_lay.setSpacing(8)
+
+        row = QHBoxLayout()
+        col = QVBoxLayout()
+        self._status_title = QLabel("Not Connected")
+        self._status_title.setProperty("heading", True)
+        self._status_sub = QLabel("")
+        self._status_sub.setProperty("dim", True)
+        self._status_sub.setWordWrap(True)
+        col.addWidget(self._status_title)
+        col.addWidget(self._status_sub)
+        row.addLayout(col, 1)
+
+        self._auth_btn = QPushButton("Sign in with Google")
+        self._auth_btn.clicked.connect(self._on_auth_clicked)
+        row.addWidget(self._auth_btn)
+        a_lay.addLayout(row)
+
+        self._auto_chk = QCheckBox("Auto-upload new local save backups to Google Drive")
+        self._auto_chk.setChecked(self._win.config.gdrive_auto_upload)
+        self._auto_chk.toggled.connect(self._on_auto_toggled)
+        a_lay.addWidget(self._auto_chk)
+        root.addWidget(acct)
+
+        # Credentials card
+        cred = QFrame()
+        cred.setProperty("card", True)
+        c_lay = QVBoxLayout(cred)
+        c_lay.setContentsMargins(16, 14, 16, 14)
+        c_lay.setSpacing(8)
+
+        c_hdr = QHBoxLayout()
+        c_t = QLabel("Google OAuth Desktop Credentials")
+        c_t.setProperty("heading", True)
+        c_hdr.addWidget(c_t, 1)
+        imp_btn = QPushButton("Import credentials.json...")
+        imp_btn.clicked.connect(self._on_import_json)
+        c_hdr.addWidget(imp_btn)
+        c_lay.addLayout(c_hdr)
+
+        c_sub = QLabel(
+            "Uses the least-privilege drive.file scope so Steam Save Finder only sees backups it creates."
+        )
+        c_sub.setProperty("dim", True)
+        c_sub.setWordWrap(True)
+        c_lay.addWidget(c_sub)
+
+        self._cid_edit = QLineEdit(self._win.config.gdrive_client_id)
+        self._cid_edit.setPlaceholderText("Google OAuth Client ID")
+        self._csec_edit = QLineEdit(self._win.config.gdrive_client_secret)
+        self._csec_edit.setPlaceholderText("Client Secret (optional for PKCE)")
+        c_lay.addWidget(self._cid_edit)
+        c_lay.addWidget(self._csec_edit)
+
+        save_row = QHBoxLayout()
+        save_row.addStretch(1)
+        save_btn = QPushButton("Save Credentials")
+        save_btn.clicked.connect(self._on_save_creds)
+        save_row.addWidget(save_btn)
+        c_lay.addLayout(save_row)
+
+        guide = QLabel(
+            "Quick setup:\n"
+            "1. Open console.cloud.google.com and create a project.\n"
+            "2. Enable the Google Drive API under APIs & Services > Library.\n"
+            "3. Set up OAuth Consent Screen (External, add your email as a Test User).\n"
+            "4. Create Credentials > OAuth client ID > Desktop app, download JSON, and click Import above."
+        )
+        guide.setProperty("dim", True)
+        guide.setWordWrap(True)
+        c_lay.addWidget(guide)
+        root.addWidget(cred)
+        root.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        root.addLayout(foot)
+
+        self._refresh_status()
+
+    def _refresh_status(self):
+        gd = self._win.gdrive
+        if gd.is_signed_in:
+            email = gd.user_email or "Google account"
+            self._status_title.setText("Connected to Google Drive")
+            self._status_sub.setText(f"Signed in as {email}")
+            self._auth_btn.setText("Sign Out")
+            self._auth_btn.setProperty("primary", False)
+            self._auth_btn.setProperty("danger", True)
+        else:
+            self._status_title.setText("Not Connected")
+            self._status_sub.setText(
+                "Ready to sign in" if gd.is_configured else "Import credentials.json or enter a Client ID first"
+            )
+            self._auth_btn.setText("Sign in with Google")
+            self._auth_btn.setProperty("danger", False)
+            self._auth_btn.setProperty("primary", True)
+        self._auth_btn.style().unpolish(self._auth_btn)
+        self._auth_btn.style().polish(self._auth_btn)
+
+    def _on_auto_toggled(self, checked: bool):
+        self._win.config.gdrive_auto_upload = checked
+        self._win.config.save()
+
+    def _on_save_creds(self):
+        cid = self._cid_edit.text().strip()
+        csec = self._csec_edit.text().strip()
+        self._win.config.gdrive_client_id = cid
+        self._win.config.gdrive_client_secret = csec
+        self._win.config.save()
+        self._win.gdrive.configure(cid, csec)
+        self._refresh_status()
+        self._win.toast("Saved Google Drive credentials")
+
+    def _on_import_json(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Google OAuth credentials.json", "", "JSON Files (*.json);;All Files (*)"
+        )
+        if not path:
+            return
+        try:
+            cid, csec = parse_credentials_json(path)
+        except DriveError as exc:
+            QMessageBox.critical(self, "Invalid Credentials File", str(exc))
+            return
+        self._cid_edit.setText(cid)
+        self._csec_edit.setText(csec)
+        self._on_save_creds()
+
+    def _on_auth_clicked(self):
+        if self._busy:
+            return
+        if self._win.gdrive.is_signed_in:
+            self._win.gdrive.sign_out()
+            self._refresh_status()
+            self._win.toast("Signed out of Google Drive")
+            return
+
+        self._on_save_creds()
+        if not self._win.gdrive.is_configured:
+            QMessageBox.warning(
+                self,
+                "Credentials Needed",
+                "Import your Google Cloud Desktop credentials.json or enter a Client ID first.",
+            )
+            return
+
+        self._busy = True
+        self._auth_btn.setEnabled(False)
+        self._status_sub.setText("Waiting for sign-in in your web browser...")
+
+        def worker():
+            try:
+                email = self._win.gdrive.sign_in()
+                self._signin_finished.emit(email, None)
+            except Exception as exc:
+                self._signin_finished.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_signin_done(self, email: str, err: Exception | None):
+        self._busy = False
+        self._auth_btn.setEnabled(True)
+        self._refresh_status()
+        if err:
+            QMessageBox.critical(self, "Google Sign-In Failed", str(err))
+            return
+        self._win.toast(f"Connected to Google Drive ({email or 'signed in'})")
+
+
+# --------------------------------------------------------------- Update Dialog
+
+
+class UpdateDialog(QDialog):
+    _check_finished = Signal(object, object)
+    _apply_finished = Signal(str, object)
+
+    def __init__(self, window, initial_info: UpdateInfo | None = None):
+        super().__init__(window)
+        self._win = window
+        self._info: UpdateInfo | None = initial_info
+        self._busy = False
+
+        self.setWindowTitle("Software Updates")
+        self.resize(580, 460)
+        self._check_finished.connect(self._on_check_done)
+        self._apply_finished.connect(self._on_apply_done)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        card = QFrame()
+        card.setProperty("card", True)
+        c_lay = QVBoxLayout(card)
+        c_lay.setContentsMargins(16, 14, 16, 14)
+        c_lay.setSpacing(8)
+
+        self._title_lbl = QLabel("Ready to check for updates")
+        self._title_lbl.setProperty("heading", True)
+        self._sub_lbl = QLabel("")
+        self._sub_lbl.setProperty("dim", True)
+        self._sub_lbl.setWordWrap(True)
+        c_lay.addWidget(self._title_lbl)
+        c_lay.addWidget(self._sub_lbl)
+
+        btns = QHBoxLayout()
+        self._check_btn = QPushButton("Check Now")
+        self._check_btn.clicked.connect(self._check_now)
+        self._apply_btn = QPushButton("Update & Restart")
+        self._apply_btn.setProperty("primary", True)
+        self._apply_btn.setVisible(False)
+        self._apply_btn.clicked.connect(self._apply_now)
+        btns.addWidget(self._check_btn)
+        btns.addWidget(self._apply_btn)
+        btns.addStretch(1)
+        c_lay.addLayout(btns)
+        root.addWidget(card)
+
+        self._commits_card = QFrame()
+        self._commits_card.setProperty("card", True)
+        cm_lay = QVBoxLayout(self._commits_card)
+        cm_lay.setContentsMargins(16, 12, 16, 12)
+        cm_h = QLabel("Incoming Changes")
+        cm_h.setProperty("heading", True)
+        self._commits_lbl = QLabel("")
+        self._commits_lbl.setProperty("mono", True)
+        self._commits_lbl.setWordWrap(True)
+        cm_lay.addWidget(cm_h)
+        cm_lay.addWidget(self._commits_lbl)
+        self._commits_card.setVisible(False)
+        root.addWidget(self._commits_card)
+
+        prefs = QFrame()
+        prefs.setProperty("card", True)
+        p_lay = QVBoxLayout(prefs)
+        p_lay.setContentsMargins(16, 12, 16, 12)
+        p_lay.setSpacing(8)
+        chk_sw = QCheckBox("Check for updates automatically on startup")
+        chk_sw.setChecked(self._win.config.auto_check_updates)
+        chk_sw.toggled.connect(self._on_toggle_check)
+        pull_sw = QCheckBox("Auto-pull git updates when available (clean working tree only)")
+        pull_sw.setChecked(self._win.config.auto_pull_updates)
+        pull_sw.toggled.connect(self._on_toggle_pull)
+        p_lay.addWidget(chk_sw)
+        p_lay.addWidget(pull_sw)
+        root.addWidget(prefs)
+        root.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        root.addLayout(foot)
+
+        if initial_info is not None:
+            self._render_info(initial_info)
+        else:
+            self._check_now()
+
+    def _on_toggle_check(self, checked: bool):
+        self._win.config.auto_check_updates = checked
+        self._win.config.save()
+
+    def _on_toggle_pull(self, checked: bool):
+        self._win.config.auto_pull_updates = checked
+        self._win.config.save()
+
+    def _check_now(self):
+        if self._busy:
+            return
+        self._busy = True
+        self._check_btn.setEnabled(False)
+        self._apply_btn.setVisible(False)
+        self._title_lbl.setText("Checking for updates...")
+        self._sub_lbl.setText("")
+
+        def worker():
+            try:
+                info = check_for_updates()
+                self._check_finished.emit(info, None)
+            except Exception as exc:
+                self._check_finished.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_check_done(self, info: UpdateInfo | None, err: Exception | None):
+        self._busy = False
+        self._check_btn.setEnabled(True)
+        if err:
+            self._title_lbl.setText("Update check failed")
+            self._sub_lbl.setText(str(err))
+            return
+        self._render_info(info)
+
+    def _render_info(self, info: UpdateInfo):
+        self._info = info
+        if info.available:
+            self._title_lbl.setText(f"Update available: {info.latest_version}")
+            self._sub_lbl.setText(f"Current: {info.current_version} · {info.summary}")
+            if info.mode == "git":
+                self._apply_btn.setText("Pull Update & Restart")
+            elif getattr(sys, "frozen", False) and info.download_url:
+                self._apply_btn.setText("Download & Install Update")
+            else:
+                self._apply_btn.setText("Open Release Page")
+            self._apply_btn.setVisible(True)
+        else:
+            self._title_lbl.setText("Up to date")
+            self._sub_lbl.setText(f"{info.current_version} · {info.summary}")
+            self._apply_btn.setVisible(False)
+
+        if info.commits:
+            self._commits_lbl.setText("\n".join(info.commits))
+            self._commits_card.setVisible(True)
+        else:
+            self._commits_card.setVisible(False)
+
+    def _apply_now(self):
+        if self._busy or not self._info:
+            return
+        info = self._info
+        if info.mode == "release" and not (getattr(sys, "frozen", False) and info.download_url):
+            if info.release_url:
+                open_uri(info.release_url)
+            return
+
+        self._busy = True
+        self._apply_btn.setEnabled(False)
+        self._check_btn.setEnabled(False)
+        self._title_lbl.setText("Applying update...")
+
+        def worker():
+            try:
+                if info.mode == "git":
+                    msg = apply_git_update(info)
+                else:
+                    msg = apply_windows_exe_update(info)
+                self._apply_finished.emit(msg, None)
+            except Exception as exc:
+                self._apply_finished.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_apply_done(self, msg: str, err: Exception | None):
+        self._busy = False
+        self._apply_btn.setEnabled(True)
+        self._check_btn.setEnabled(True)
+        if err:
+            QMessageBox.critical(self, "Update Failed", str(err))
+            return
+
+        if self._info and self._info.mode == "release" and getattr(sys, "frozen", False):
+            QMessageBox.information(self, "Restarting to Update", msg)
+            self._win.close()
+            QApplication.quit()
+            return
+
+        ans = QMessageBox.question(
+            self,
+            "Update Installed",
+            f"{msg}\n\nRestart Steam Save Finder now to use the updated version?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._win.close()
+            restart_app()
+        else:
+            self.accept()

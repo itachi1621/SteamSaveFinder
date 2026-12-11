@@ -24,7 +24,7 @@ a = Analysis(
             "assets/icons/hicolor/256x256/apps",
         ),
     ],
-    hiddenimports=["yaml", "steam_save_finder.platform_win"],
+    hiddenimports=["yaml", "steam_save_finder.platform_win", "steam_save_finder.gdrive", "steam_save_finder.updater"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

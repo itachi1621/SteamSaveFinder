@@ -20,6 +20,11 @@ class Config:
     window_width: int = 1220
     window_height: int = 780
     backup_dir: str = ""
+    gdrive_client_id: str = ""
+    gdrive_client_secret: str = ""
+    gdrive_auto_upload: bool = False
+    auto_check_updates: bool = True
+    auto_pull_updates: bool = False
 
     @property
     def effective_backup_dir(self) -> str:
@@ -47,6 +52,11 @@ class Config:
             window_width=max(700, int(data.get("window_width", 1220))),
             window_height=max(500, int(data.get("window_height", 780))),
             backup_dir=str(data.get("backup_dir", "") or ""),
+            gdrive_client_id=str(data.get("gdrive_client_id", "") or ""),
+            gdrive_client_secret=str(data.get("gdrive_client_secret", "") or ""),
+            gdrive_auto_upload=bool(data.get("gdrive_auto_upload", False)),
+            auto_check_updates=bool(data.get("auto_check_updates", True)),
+            auto_pull_updates=bool(data.get("auto_pull_updates", False)),
         )
 
     def save(self) -> None:
@@ -59,6 +69,11 @@ class Config:
                 "window_width": self.window_width,
                 "window_height": self.window_height,
                 "backup_dir": self.backup_dir,
+                "gdrive_client_id": self.gdrive_client_id,
+                "gdrive_client_secret": self.gdrive_client_secret,
+                "gdrive_auto_upload": self.gdrive_auto_upload,
+                "auto_check_updates": self.auto_check_updates,
+                "auto_pull_updates": self.auto_pull_updates,
             }
             with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2)
