@@ -9,31 +9,31 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(GTK4)-3584e4?style=flat-square&logo=linux&logoColor=white)](https://github.com/itachi1621/SteamSaveFinder)
 [![Windows](https://img.shields.io/badge/Windows%20Edition-branch%20%7C%20.exe-0078d4?style=flat-square&logo=windows&logoColor=white)](https://github.com/itachi1621/SteamSaveFinder/tree/windows)
 [![Releases](https://img.shields.io/github/v/release/itachi1621/SteamSaveFinder?style=flat-square&color=2ec27e)](https://github.com/itachi1621/SteamSaveFinder/releases)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white)](#requirements)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white)](#-requirements)
 [![License](https://img.shields.io/badge/License-MIT-613583?style=flat-square)](LICENSE)
 
-[Quick Start](#quick-start) · [Features](#features) · [Google Drive Sync](#optional-google-drive-sync) · [Docker](#running-with-docker) · [Windows Version](https://github.com/itachi1621/SteamSaveFinder/tree/windows)
+[🚀 Quick Start](#-quick-start) · [✨ Features](#-features) · [☁️ Google Drive Sync](#-optional-google-drive-sync) · [🐳 Docker](#-running-with-docker) · [🪟 Windows Version](https://github.com/itachi1621/SteamSaveFinder/tree/windows)
 
 </div>
 
 ---
 
-## Features
+## ✨ Features
 
 | Feature | What it does |
 | :--- | :--- |
-| **Multi-Drive Discovery** | Reads Steam's `libraryfolders.vdf`, auto-detects extra libraries on mounted drives (`/mnt/*`, `/media/*`, `/run/media/*`), and lets you add custom folders via **Drives & Libraries** (`Ctrl+D`). |
-| **Steam & Non-Steam Support** | Lists **Steam Native**, **Steam Proton**, **Non-Steam Proton**, and **Non-Steam Native** games with their App IDs, 64-bit shortcut GameIDs, and auto-detected Steam App IDs (`steam_appid.txt` / emulator configs). |
-| **Smart Save Detection** | Uses the community [Ludusavi / PCGamingWiki database](https://github.com/mtkennerly/ludusavi-manifest) (~22,000+ games), Steam Cloud `userdata`, Proton prefixes (`compatdata`), Steam emulator save folders (GSE, Goldberg, RUNE, CODEX), standard Linux save dirs, and in-game folders. |
-| **One-Click File Jump** | Jump straight to any save folder (highlighting single save files via `org.freedesktop.FileManager1`), open the game install folder or Proton `steamuser` directory, or copy IDs and paths in one click. |
-| **Backup & Restore** | Snapshot save folders into integrity-verified `.zip` archives with notes, and restore in **Merge** or **Clean Replace** mode with an automatic safety backup taken first. |
-| **Optional Google Drive Sync** | Connect a Google account (`drive.file` least-privilege scope) to upload backups to `SteamSaveFinder Backups`, auto-upload new snapshots, download locally, or restore directly from Drive. |
-| **Non-Steam to Steam Transfer** | Automatically detects matching Non-Steam and Steam game pairs (even across different drives), maps Proton prefix or emulator saves to the Steam version, and backs up existing Steam saves before copying. |
-| **Built-in Auto Updater** | Checks GitHub on startup for new commits on your current branch and supports one-click **Pull Update & Restart** or automatic fast-forward `git pull`. |
+| 💾 **Multi-Drive Discovery** | Reads Steam's `libraryfolders.vdf`, auto-detects extra libraries on mounted drives (`/mnt/*`, `/media/*`, `/run/media/*`), and lets you add custom folders via **Drives & Libraries** (`Ctrl+D`). |
+| 🎮 **Steam & Non-Steam Support** | Lists **Steam Native**, **Steam Proton**, **Non-Steam Proton**, and **Non-Steam Native** games with their App IDs, 64-bit shortcut GameIDs, and auto-detected Steam App IDs (`steam_appid.txt` / emulator configs). |
+| 🔍 **Smart Save Detection** | Uses the community [Ludusavi / PCGamingWiki database](https://github.com/mtkennerly/ludusavi-manifest) (~22,000+ games), Steam Cloud `userdata`, Proton prefixes (`compatdata`), Steam emulator save folders (GSE, Goldberg, RUNE, CODEX), standard Linux save dirs, and in-game folders. |
+| 📂 **One-Click File Jump** | Jump straight to any save folder (highlighting single save files via `org.freedesktop.FileManager1`), open the game install folder or Proton `steamuser` directory, or copy IDs and paths in one click. |
+| 🗜️ **Backup & Restore** | Snapshot save folders into integrity-verified `.zip` archives with notes, and restore in **Merge** or **Clean Replace** mode with an automatic safety backup taken first. |
+| ☁️ **Optional Google Drive Sync** | Connect a Google account (`drive.file` least-privilege scope) to upload backups to `SteamSaveFinder Backups`, auto-upload new snapshots, download locally, or restore directly from Drive. |
+| 🔀 **Non-Steam to Steam Transfer** | Automatically detects matching Non-Steam and Steam game pairs (even across different drives), maps Proton prefix or emulator saves to the Steam version, and backs up existing Steam saves before copying. |
+| 🔄 **Built-in Auto Updater** | Checks GitHub on startup for new commits on your current branch and supports one-click **Pull Update & Restart** or automatic fast-forward `git pull`. |
 
 ---
 
-## Requirements
+## 📦 Requirements
 
 - Linux with Python 3.10+
 - GTK 4 & libadwaita (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`)
@@ -61,7 +61,7 @@ sudo pacman -S python-gobject gtk4 libadwaita python-yaml
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
 Run directly from the repository:
 ```bash
@@ -82,7 +82,7 @@ Uninstall the launcher, icons, and CLI symlink later (your save backups are alwa
 
 ---
 
-## Optional Google Drive Sync
+## ☁️ Optional Google Drive Sync
 
 Google Drive sync is completely optional and uses only Python's standard library (OAuth 2.0 + PKCE and Drive API v3) with the least-privilege `drive.file` permission, meaning the app can only see backups it creates inside its own `SteamSaveFinder Backups` folder.
 
@@ -92,7 +92,7 @@ Google Drive sync is completely optional and uses only Python's standard library
 
 ---
 
-## Running with Docker
+## 🐳 Running with Docker
 
 Build the container image locally:
 ```bash
@@ -117,14 +117,14 @@ docker run --rm \
   steam-save-finder
 ```
 
-> **Tips:**
+> 💡 **Tips:**
 > - Mount extra game drives at the same path inside the container (`-v /mnt/storage:/mnt/storage`) so Steam's `libraryfolders.vdf` paths match.
 > - On Wayland, also pass `-e WAYLAND_DISPLAY="$WAYLAND_DISPLAY"` and `-v "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"`.
 > - Without GPU passthrough, remove `--device /dev/dri:/dev/dri` and pass `-e GSK_RENDERER=cairo`.
 
 ---
 
-## Keyboard Shortcuts
+## ⌨️ Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -135,7 +135,7 @@ docker run --rm \
 
 ---
 
-## Running Tests
+## 🧪 Running Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -143,6 +143,6 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## Credits & License
+## 👤 Credits & License
 
 Created by **itachi1621**. Released under the [MIT License](LICENSE).
