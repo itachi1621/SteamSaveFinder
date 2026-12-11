@@ -9,31 +9,31 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078d4?style=flat-square&logo=windows&logoColor=white)](https://github.com/itachi1621/SteamSaveFinder/releases)
 [![Linux](https://img.shields.io/badge/Linux%20Edition-main%20branch-3584e4?style=flat-square&logo=linux&logoColor=white)](https://github.com/itachi1621/SteamSaveFinder/tree/main)
 [![Releases](https://img.shields.io/github/v/release/itachi1621/SteamSaveFinder?style=flat-square&color=2ec27e)](https://github.com/itachi1621/SteamSaveFinder/releases)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white)](#quick-start)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white)](#-quick-start)
 [![License](https://img.shields.io/badge/License-MIT-613583?style=flat-square)](LICENSE)
 
-[Download .exe](https://github.com/itachi1621/SteamSaveFinder/releases) · [Quick Start](#quick-start) · [Features](#features) · [Google Drive Sync](#optional-google-drive-sync) · [Build Locally](#build-a-single-file-exe)
+[⬇️ Download .exe](https://github.com/itachi1621/SteamSaveFinder/releases) · [🚀 Quick Start](#-quick-start) · [✨ Features](#-features) · [☁️ Google Drive Sync](#-optional-google-drive-sync) · [🛠️ Build Locally](#-build-a-single-file-exe)
 
 </div>
 
 ---
 
-## Features
+## ✨ Features
 
 | Feature | What it does |
 | :--- | :--- |
-| **Registry & Multi-Drive Discovery** | Reads Steam's install path from the Windows Registry, parses `libraryfolders.vdf`, and auto-detects extra `SteamLibrary` folders across all fixed and removable drives (`C:\`, `D:\`, `E:\`, etc.) with drive labels and filesystems. |
-| **Steam & Non-Steam Support** | Lists all Steam games and non-Steam shortcuts (`shortcuts.vdf`) with their App IDs, 64-bit shortcut GameIDs, and auto-detected Steam App IDs (`steam_appid.txt` / emulator configs). |
-| **Windows Known Folders & Save DB** | Uses the [Ludusavi / PCGamingWiki database](https://github.com/mtkennerly/ludusavi-manifest) (~22,000+ games) + `SHGetKnownFolderPath` (handles relocated/OneDrive `Documents`, `AppData`, `LocalLow`, `Saved Games`, `ProgramData`), Steam Cloud `userdata`, and App-ID-filtered emulator saves (GSE, Goldberg, RUNE, CODEX). |
-| **One-Click Explorer Jump** | Opens save folders directly in Windows File Explorer and highlights exact save files with `explorer /select,<file>`. |
-| **Backup & Restore** | Creates integrity-verified `.zip` snapshots in `%LOCALAPPDATA%\SteamSaveFinder\backups` (configurable) and restores in **Merge** or **Clean Replace** mode with an automatic safety backup taken first. |
-| **Optional Google Drive Sync** | Link your Google account (`drive.file` least-privilege scope) to upload backups to `SteamSaveFinder Backups`, auto-upload new snapshots, download locally, or restore directly from Drive. |
-| **Non-Steam to Steam Transfer** | Automatically matches Non-Steam and Steam versions of the same title, maps emulator/in-game saves to Steam Cloud or the Steam version's save folder, detects already-shared `AppData` paths, and backs up existing Steam saves before copying. |
-| **Built-in Auto Updater** | Checks GitHub Releases on startup, downloads new `SteamSaveFinder.exe` releases with SHA-256 verification and automatic self-replace (or fast-forward `git pull` for git installs). |
+| 💾 **Registry & Multi-Drive Discovery** | Reads Steam's install path from the Windows Registry, parses `libraryfolders.vdf`, and auto-detects extra `SteamLibrary` folders across all fixed and removable drives (`C:\`, `D:\`, `E:\`, etc.) with drive labels and filesystems. |
+| 🎮 **Steam & Non-Steam Support** | Lists all Steam games and non-Steam shortcuts (`shortcuts.vdf`) with their App IDs, 64-bit shortcut GameIDs, and auto-detected Steam App IDs (`steam_appid.txt` / emulator configs). |
+| 🔍 **Windows Known Folders & Save DB** | Uses the [Ludusavi / PCGamingWiki database](https://github.com/mtkennerly/ludusavi-manifest) (~22,000+ games) + `SHGetKnownFolderPath` (handles relocated/OneDrive `Documents`, `AppData`, `LocalLow`, `Saved Games`, `ProgramData`), Steam Cloud `userdata`, and App-ID-filtered emulator saves (GSE, Goldberg, RUNE, CODEX). |
+| 📂 **One-Click Explorer Jump** | Opens save folders directly in Windows File Explorer and highlights exact save files with `explorer /select,<file>`. |
+| 🗜️ **Backup & Restore** | Creates integrity-verified `.zip` snapshots in `%LOCALAPPDATA%\SteamSaveFinder\backups` (configurable) and restores in **Merge** or **Clean Replace** mode with an automatic safety backup taken first. |
+| ☁️ **Optional Google Drive Sync** | Link your Google account (`drive.file` least-privilege scope) to upload backups to `SteamSaveFinder Backups`, auto-upload new snapshots, download locally, or restore directly from Drive. |
+| 🔀 **Non-Steam to Steam Transfer** | Automatically matches Non-Steam and Steam versions of the same title, maps emulator/in-game saves to Steam Cloud or the Steam version's save folder, detects already-shared `AppData` paths, and backs up existing Steam saves before copying. |
+| 🔄 **Built-in Auto Updater** | Checks GitHub Releases on startup, downloads new `SteamSaveFinder.exe` releases with SHA-256 verification and automatic self-replace (or fast-forward `git pull` for git installs). |
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
 ### Option 1: Download the Standalone `.exe` (Easiest)
 Download **`SteamSaveFinder.exe`** directly from the [GitHub Releases](https://github.com/itachi1621/SteamSaveFinder/releases) page and double-click to run (no Python installation required).
@@ -49,7 +49,7 @@ On first launch, `run_windows.bat` creates `.venv-win`, installs `PySide6` and `
 
 ---
 
-## Optional Google Drive Sync
+## ☁️ Optional Google Drive Sync
 
 Google Drive sync is completely optional and uses Python's standard library (OAuth 2.0 + PKCE and Drive API v3) with the least-privilege `drive.file` scope so the app can only see backups it creates inside `SteamSaveFinder Backups`.
 
@@ -59,7 +59,7 @@ Google Drive sync is completely optional and uses Python's standard library (OAu
 
 ---
 
-## Build a Single-File `.exe`
+## 🛠️ Build a Single-File `.exe`
 
 Double-click or run `build_windows.bat`:
 ```bat
@@ -71,7 +71,7 @@ Automated builds also run on GitHub Actions (`windows-latest`) on every push to 
 
 ---
 
-## Keyboard Shortcuts
+## ⌨️ Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -82,7 +82,7 @@ Automated builds also run on GitHub Actions (`windows-latest`) on every push to 
 
 ---
 
-## Running Tests
+## 🧪 Running Tests
 
 ```bat
 python -m unittest discover -s tests -v
@@ -90,6 +90,6 @@ python -m unittest discover -s tests -v
 
 ---
 
-## Credits & License
+## 👤 Credits & License
 
 Created by **itachi1621**. Released under the [MIT License](LICENSE).
