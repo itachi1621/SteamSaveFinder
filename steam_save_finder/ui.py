@@ -518,7 +518,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._detail_stack.add_named(self._welcome_status, "welcome")
 
         self._detail_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self._detail_clamp = Adw.Clamp(maximum_size=920, tightening_threshold=640)
+        self._detail_clamp = Adw.Clamp(maximum_size=1280, tightening_threshold=900)
         self._detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
         self._detail_box.set_margin_top(16)
         self._detail_box.set_margin_bottom(32)
