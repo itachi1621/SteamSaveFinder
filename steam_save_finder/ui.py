@@ -18,10 +18,12 @@ from . import APP_ID, APP_NAME, AUTHOR, VERSION
 from .backup import BackupManager, SaveTransferManager
 from .config import Config
 from .desktop import format_bytes, format_timestamp, open_in_file_manager, open_uri, pretty_path
-from .dialogs import BackupRestoreDialog, TransferDialog, show_error_dialog
+from .dialogs import BackupRestoreDialog, GoogleDriveDialog, TransferDialog, UpdateDialog, show_error_dialog
+from .gdrive import GoogleDriveClient
 from .manifest import Manifest
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport, SaveResolver
 from .steam import Game, Library, SteamScanner
+from .updater import UpdateInfo, apply_git_update, check_for_updates
 
 
 # -------------------------------------------------------------------- helpers
@@ -283,6 +285,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.resolver = SaveResolver(self.scanner, self.manifest)
         self.backups = BackupManager(self.config.effective_backup_dir)
         self.transfers = SaveTransferManager(self.scanner, self.resolver, self.backups)
+        self.gdrive = GoogleDriveClient(self.config.gdrive_client_id, self.config.gdrive_client_secret)
         self.images = ImageCache()
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssf-work")
 
@@ -327,6 +330,14 @@ class MainWindow(Adw.ApplicationWindow):
         act_backups_dir.connect("activate", lambda *_: self._open_backups_root())
         self.add_action(act_backups_dir)
 
+        act_gdrive = Gio.SimpleAction.new("gdrive", None)
+        act_gdrive.connect("activate", lambda *_: self._open_gdrive_dialog())
+        self.add_action(act_gdrive)
+
+        act_updates = Gio.SimpleAction.new("updates", None)
+        act_updates.connect("activate", lambda *_: self._open_update_dialog())
+        self.add_action(act_updates)
+
         act_search = Gio.SimpleAction.new("focus-search", None)
         act_search.connect("activate", lambda *_: self._search.grab_focus())
         self.add_action(act_search)
@@ -360,8 +371,10 @@ class MainWindow(Adw.ApplicationWindow):
         menu.append("Show Steam Tools & Runtimes", "win.show-tools")
         menu.append("Update Save Database", "win.update-db")
         menu.append("Drives & Libraries…", "win.drives")
+        menu.append("Google Drive Sync…", "win.gdrive")
         menu.append("Open Backups Folder", "win.open-backups")
         sec2 = Gio.Menu()
+        sec2.append("Check for Updates…", "win.updates")
         sec2.append("About Steam Save Finder", "win.about")
         menu.append_section(None, sec2)
 
@@ -726,6 +739,38 @@ class MainWindow(Adw.ApplicationWindow):
 
         if check_manifest and self.manifest.stale:
             self.update_manifest(force=False)
+        if check_manifest and self.config.auto_check_updates:
+            self._check_updates_background()
+        return False
+
+    def _check_updates_background(self):
+        def worker():
+            try:
+                info = check_for_updates()
+            except Exception:
+                return
+            if not info.available:
+                return
+            if self.config.auto_pull_updates and info.mode == "git":
+                try:
+                    apply_git_update(info)
+                    GLib.idle_add(self._notify_auto_pulled, info)
+                    return
+                except Exception:
+                    pass
+            GLib.idle_add(self._notify_update_available, info)
+
+        self._pool.submit(worker)
+
+    def _notify_auto_pulled(self, info: UpdateInfo):
+        self.toast(f"Auto-pulled update ({info.latest_version}). Restart app to apply.")
+        return False
+
+    def _notify_update_available(self, info: UpdateInfo):
+        toast = Adw.Toast(title=f"Update available ({info.latest_version})", timeout=8)
+        toast.set_button_label("Update")
+        toast.connect("button-clicked", lambda *_: self._open_update_dialog(info))
+        self._toast_overlay.add_toast(toast)
         return False
 
     def update_manifest(self, force: bool = False):
@@ -1556,6 +1601,14 @@ class MainWindow(Adw.ApplicationWindow):
 
     def toast(self, message: str):
         self._toast_overlay.add_toast(Adw.Toast(title=message, timeout=3))
+
+    def _open_gdrive_dialog(self):
+        dlg = GoogleDriveDialog(self)
+        dlg.present(self)
+
+    def _open_update_dialog(self, info: UpdateInfo | None = None):
+        dlg = UpdateDialog(self, initial_info=info)
+        dlg.present(self)
 
     def _open_drives_dialog(self):
         dlg = LibrariesDialog(self)

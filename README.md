@@ -23,10 +23,15 @@
 - Checks **Steam Cloud** folders (`userdata/<account>/<appid>/remote`), **Proton prefixes** (`compatdata/<id>/pfx`), **Steam emulator** save directories (GSE, Goldberg, RUNE, CODEX, etc.), **Linux native** directories (`~/.config/unity3d`, `~/.local/share`, `~/.config`, Godot, Ren'Py, etc.), and in-game save folders.
 - Jump directly to any save folder (highlighting single save files via `org.freedesktop.FileManager1` / `xdg-open`), open the game's install folder or Proton `steamuser` directory, or copy IDs and paths in one click.
 
-### Save Backup & Restore
+### Save Backup & Restore (Local + Optional Google Drive)
 - **Verified `.zip` Snapshots**: Back up one or more detected save folders for any game into timestamped, integrity-verified `.zip` archives containing full restore metadata (`backup_manifest.json`) and optional user notes.
 - **Safe Restores**: Restore any backup in **Merge / Overwrite** or **Clean Replace** mode. By default, Steam Save Finder automatically takes a **safety backup** of your current saves before overwriting anything.
+- **Optional Google Drive Cloud Sync**: Connect your Google account using a Desktop OAuth `credentials.json` (least-privilege `drive.file` scope) to upload backups to a dedicated `SteamSaveFinder Backups` folder, auto-upload new backups, download cloud backups locally, or download and restore directly.
 - **Configurable Storage**: Backups default to `~/.local/share/steam-save-finder/backups` and can be moved to any folder or drive from the Backup & Restore dialog.
+
+### Built-in Updater
+- Automatically checks GitHub on startup for new commits on your current branch (or newer releases) and shows a notification when an update is ready.
+- Supports one-click **Pull Update & Restart** (or optional automatic fast-forward `git pull` on startup when your working tree is clean).
 
 ### Non-Steam → Steam Save Transfer
 - **Automatic Counterpart Matching**: When you own both a non-Steam version and a Steam version of the same title (even across different drives), Steam Save Finder detects the pair automatically via Steam App ID, database identity, or title matching — and also lets you select any installed Steam game manually.
@@ -142,7 +147,9 @@ SteamSaveFinder/
 │   ├── manifest.py                   # Ludusavi / PCGamingWiki manifest downloader & cache
 │   ├── saves.py                      # Multi-source save location resolver
 │   ├── backup.py                     # Backup, restore & Non-Steam -> Steam transfer engine
-│   ├── dialogs.py                    # Backup & Restore and Save Transfer GTK4 dialogs
+│   ├── gdrive.py                     # Optional Google Drive OAuth 2.0 + Drive API v3 client
+│   ├── updater.py                    # Git auto-pull & GitHub release update checker
+│   ├── dialogs.py                    # Backup, Google Drive, Update & Transfer GTK4 dialogs
 │   ├── ui.py                         # Main GTK4 + libadwaita application window
 │   ├── config.py                     # Persistent user preferences
 │   ├── desktop.py                    # File manager reveal, URIs & formatting helpers

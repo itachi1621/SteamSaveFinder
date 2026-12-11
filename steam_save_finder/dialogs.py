@@ -20,9 +20,11 @@ from .backup import (
     TransferCandidate,
     TransferTargetPath,
 )
-from .desktop import format_bytes, format_timestamp, pretty_path
+from .desktop import format_bytes, format_timestamp, open_uri, pretty_path
+from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport
 from .steam import Game
+from .updater import UpdateError, UpdateInfo, apply_git_update, check_for_updates, restart_app
 
 
 def _escape(text: str) -> str:
@@ -51,6 +53,7 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
         self._busy = False
         self._loc_switches: list[tuple[SaveLocation, Adw.SwitchRow]] = []
         self._backup_rows: list[Gtk.Widget] = []
+        self._cloud_rows: list[Gtk.Widget] = []
 
         self.set_title(f"Backups — {game.name}")
         self.set_content_width(660)
@@ -114,6 +117,25 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
         )
         page.add(self._list_group)
 
+        # ---- Group 2b: Google Drive Cloud Backups ----
+        self._cloud_group = Adw.PreferencesGroup(
+            title="Google Drive Cloud Backups (Optional)",
+            description="Upload, download, or restore save snapshots synced to your Google Drive.",
+        )
+        cloud_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._cloud_refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh cloud backups")
+        self._cloud_refresh_btn.add_css_class("flat")
+        self._cloud_refresh_btn.set_valign(Gtk.Align.CENTER)
+        self._cloud_refresh_btn.connect("clicked", lambda *_: self._refresh_cloud_backups())
+        cloud_hdr.append(self._cloud_refresh_btn)
+
+        gd_cfg_btn = Gtk.Button(label="Google Drive Setup")
+        gd_cfg_btn.set_valign(Gtk.Align.CENTER)
+        gd_cfg_btn.connect("clicked", lambda *_: self._open_gdrive_setup())
+        cloud_hdr.append(gd_cfg_btn)
+        self._cloud_group.set_header_suffix(cloud_hdr)
+        page.add(self._cloud_group)
+
         # ---- Group 3: Backup Storage Folder ----
         storage_group = Adw.PreferencesGroup(title="Backup Storage")
         self._dir_row = Adw.ActionRow(
@@ -134,6 +156,7 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
         page.add(storage_group)
 
         self._refresh_backups()
+        self._refresh_cloud_backups()
 
     def _refresh_backups(self):
         for r in self._backup_rows:
@@ -177,6 +200,13 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
             restore_btn.set_valign(Gtk.Align.CENTER)
             restore_btn.connect("clicked", lambda _b, r=rec: self._confirm_restore(r))
             row.add_suffix(restore_btn)
+
+            if self._win.gdrive.is_signed_in:
+                up_btn = Gtk.Button(icon_name="document-send-symbolic", tooltip_text="Upload backup to Google Drive")
+                up_btn.add_css_class("flat")
+                up_btn.set_valign(Gtk.Align.CENTER)
+                up_btn.connect("clicked", lambda _b, r=rec: self._upload_to_drive(r))
+                row.add_suffix(up_btn)
 
             open_btn = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Show archive in file manager")
             open_btn.add_css_class("flat")
@@ -233,6 +263,8 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
             f"Backed up {rec.total_files:,} file{'s' if rec.total_files != 1 else ''} "
             f"({format_bytes(rec.archive_size)})"
         )
+        if self._win.gdrive.is_signed_in and self._win.config.gdrive_auto_upload:
+            self._upload_to_drive(rec, silent_start=True)
         return False
 
     def _confirm_restore(self, rec: BackupRecord):
@@ -356,6 +388,175 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
         self._win.set_backup_dir(gfile.get_path())
         self._dir_row.set_subtitle(_escape(pretty_path(self._win.config.effective_backup_dir)))
         self._refresh_backups()
+
+    # ---- Google Drive cloud backup helpers ----
+    def _open_gdrive_setup(self):
+        dlg = GoogleDriveDialog(self._win, on_changed=self._on_gdrive_changed)
+        dlg.present(self)
+
+    def _on_gdrive_changed(self):
+        self._refresh_backups()
+        self._refresh_cloud_backups()
+
+    def _clear_cloud_rows(self):
+        for r in self._cloud_rows:
+            self._cloud_group.remove(r)
+        self._cloud_rows.clear()
+
+    def _refresh_cloud_backups(self):
+        self._clear_cloud_rows()
+        if not self._win.gdrive.is_signed_in:
+            self._cloud_refresh_btn.set_visible(False)
+            row = Adw.ActionRow(
+                title="Google Drive Not Connected",
+                subtitle="Click Google Drive Setup to link an account and sync backups to the cloud.",
+            )
+            self._cloud_group.add(row)
+            self._cloud_rows.append(row)
+            return
+
+        self._cloud_refresh_btn.set_visible(True)
+        loading = Adw.ActionRow(title="Loading Google Drive backups...")
+        spin = Gtk.Spinner(spinning=True)
+        spin.set_valign(Gtk.Align.CENTER)
+        loading.add_suffix(spin)
+        self._cloud_group.add(loading)
+        self._cloud_rows.append(loading)
+
+        def worker():
+            try:
+                recs = self._win.gdrive.list_backups(self._game)
+                GLib.idle_add(self._on_cloud_listed, recs, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_cloud_listed, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_cloud_listed(self, recs: list[CloudBackupRecord] | None, err: Exception | None):
+        self._clear_cloud_rows()
+        if err:
+            row = Adw.ActionRow(title="Could not load Google Drive backups", subtitle=_escape(str(err)))
+            self._cloud_group.add(row)
+            self._cloud_rows.append(row)
+            return False
+
+        if not recs:
+            acct = self._win.gdrive.user_email or "connected account"
+            row = Adw.ActionRow(
+                title="No Cloud Backups for This Game Yet",
+                subtitle=_escape(f"Connected as {acct}. Use the upload icon on any local backup above."),
+            )
+            self._cloud_group.add(row)
+            self._cloud_rows.append(row)
+            return False
+
+        for crec in recs:
+            t_parts = [format_timestamp(crec.created_at) if crec.created_at else crec.name]
+            if crec.note:
+                t_parts.append(crec.note)
+            s_parts = [f"{format_bytes(crec.size)} zipped"]
+            if crec.total_files:
+                s_parts.insert(0, f"{crec.total_files:,} file{'s' if crec.total_files != 1 else ''}")
+
+            row = Adw.ActionRow(
+                title=_escape(" - ".join(t_parts)),
+                subtitle=_escape(" · ".join(s_parts)),
+            )
+
+            rst_btn = Gtk.Button(label="Restore")
+            rst_btn.set_valign(Gtk.Align.CENTER)
+            rst_btn.connect("clicked", lambda _b, r=crec: self._download_cloud(r, then_restore=True))
+            row.add_suffix(rst_btn)
+
+            dl_btn = Gtk.Button(icon_name="document-save-symbolic", tooltip_text="Download to local backups")
+            dl_btn.add_css_class("flat")
+            dl_btn.set_valign(Gtk.Align.CENTER)
+            dl_btn.connect("clicked", lambda _b, r=crec: self._download_cloud(r, then_restore=False))
+            row.add_suffix(dl_btn)
+
+            del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete from Google Drive")
+            del_btn.add_css_class("flat")
+            del_btn.set_valign(Gtk.Align.CENTER)
+            del_btn.connect("clicked", lambda _b, r=crec: self._confirm_delete_cloud(r))
+            row.add_suffix(del_btn)
+
+            self._cloud_group.add(row)
+            self._cloud_rows.append(row)
+        return False
+
+    def _upload_to_drive(self, rec: BackupRecord, silent_start: bool = False):
+        if not silent_start:
+            self._win.toast(f"Uploading {rec.id} to Google Drive...")
+
+        def worker():
+            try:
+                crec = self._win.gdrive.upload_backup(rec)
+                GLib.idle_add(self._on_upload_done, crec, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_upload_done, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_upload_done(self, crec: CloudBackupRecord | None, err: Exception | None):
+        if err:
+            show_error_dialog(self, "Google Drive Upload Failed", str(err))
+            return False
+        self._win.toast(f"Uploaded {crec.name} to Google Drive")
+        self._refresh_cloud_backups()
+        return False
+
+    def _download_cloud(self, crec: CloudBackupRecord, then_restore: bool):
+        self._win.toast(f"Downloading {crec.name} from Google Drive...")
+
+        def worker():
+            try:
+                local_rec = self._win.gdrive.download_backup(crec, self._win.backups, self._game)
+                GLib.idle_add(self._on_download_done, local_rec, then_restore, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_download_done, None, then_restore, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_download_done(self, local_rec: BackupRecord | None, then_restore: bool, err: Exception | None):
+        if err:
+            show_error_dialog(self, "Google Drive Download Failed", str(err))
+            return False
+        self._refresh_backups()
+        if then_restore:
+            self._confirm_restore(local_rec)
+        else:
+            self._win.toast(f"Downloaded {local_rec.id} to local backups")
+        return False
+
+    def _confirm_delete_cloud(self, crec: CloudBackupRecord):
+        dlg = Adw.AlertDialog(
+            heading="Delete Cloud Backup?",
+            body=f"Permanently delete {crec.name} from Google Drive? (Local backups will not be affected.)",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.connect("response", lambda _d, r: self._do_delete_cloud(crec) if r == "delete" else None)
+        dlg.present(self)
+
+    def _do_delete_cloud(self, crec: CloudBackupRecord):
+        def worker():
+            try:
+                self._win.gdrive.delete_backup(crec.file_id)
+                GLib.idle_add(self._on_delete_cloud_done, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_delete_cloud_done, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_delete_cloud_done(self, err: Exception | None):
+        if err:
+            show_error_dialog(self, "Could Not Delete Cloud Backup", str(err))
+            return False
+        self._win.toast("Deleted cloud backup from Google Drive")
+        self._refresh_cloud_backups()
+        return False
 
 
 # --------------------------------------------------- Non-Steam -> Steam Transfer
@@ -699,4 +900,392 @@ class TransferDialog(Adw.PreferencesDialog):
         done.connect("response", on_done_resp)
         done.present(self)
         self._win.toast(f"Transferred {res.files_copied:,} file(s) to {tgt_game.name}")
+        return False
+
+
+# ------------------------------------------------------- Google Drive Settings
+
+
+class GoogleDriveDialog(Adw.PreferencesDialog):
+    """Configure optional Google Drive OAuth credentials, sign in/out, and auto-upload."""
+
+    def __init__(self, window, on_changed=None):
+        super().__init__()
+        self._win = window
+        self._on_changed = on_changed
+        self._busy = False
+
+        self.set_title("Google Drive Cloud Sync")
+        self.set_content_width(620)
+        self.set_content_height(560)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        # Account status group
+        acct_group = Adw.PreferencesGroup(
+            title="Account Status",
+            description=(
+                "Optional cloud storage for your save backups. Uses the least-privilege "
+                "drive.file permission so the app only sees backups it creates."
+            ),
+        )
+        self._status_row = Adw.ActionRow(title="Status")
+        self._auth_spinner = Gtk.Spinner()
+        self._auth_spinner.set_valign(Gtk.Align.CENTER)
+        self._auth_spinner.set_visible(False)
+        self._status_row.add_suffix(self._auth_spinner)
+
+        self._auth_btn = Gtk.Button()
+        self._auth_btn.set_valign(Gtk.Align.CENTER)
+        self._auth_btn.connect("clicked", self._on_auth_clicked)
+        self._status_row.add_suffix(self._auth_btn)
+        acct_group.add(self._status_row)
+
+        self._auto_sw = Adw.SwitchRow(
+            title="Auto-upload New Backups",
+            subtitle="Automatically upload new local save backups to Google Drive when signed in",
+        )
+        self._auto_sw.set_active(self._win.config.gdrive_auto_upload)
+        self._auto_sw.connect("notify::active", self._on_auto_toggled)
+        acct_group.add(self._auto_sw)
+        page.add(acct_group)
+
+        # OAuth credentials group
+        cred_group = Adw.PreferencesGroup(
+            title="Google OAuth Desktop Credentials",
+            description="Import credentials.json from Google Cloud Console or enter your Client ID below.",
+        )
+        imp_btn = Gtk.Button(label="Import credentials.json...")
+        imp_btn.set_valign(Gtk.Align.CENTER)
+        imp_btn.connect("clicked", self._on_import_json)
+        cred_group.set_header_suffix(imp_btn)
+
+        self._cid_entry = Adw.EntryRow(title="Client ID")
+        self._cid_entry.set_text(self._win.config.gdrive_client_id)
+        cred_group.add(self._cid_entry)
+
+        self._csec_entry = Adw.EntryRow(title="Client Secret (optional for PKCE)")
+        self._csec_entry.set_text(self._win.config.gdrive_client_secret)
+        cred_group.add(self._csec_entry)
+
+        save_row = Adw.ActionRow(
+            title="Save OAuth Credentials",
+            subtitle="Stored locally in your app config",
+        )
+        save_btn = Gtk.Button(label="Save")
+        save_btn.set_valign(Gtk.Align.CENTER)
+        save_btn.connect("clicked", self._on_save_creds)
+        save_row.add_suffix(save_btn)
+        cred_group.add(save_row)
+
+        guide = Adw.ExpanderRow(
+            title="How to get a free Google Drive credentials.json",
+            subtitle="Takes about 2 minutes in Google Cloud Console",
+        )
+        steps = [
+            "1. Open console.cloud.google.com and create a project (e.g. SteamSaveFinder).",
+            "2. Enable the Google Drive API under APIs & Services > Library.",
+            "3. Configure OAuth Consent Screen (External, add your email as a Test User).",
+            "4. Under Credentials > Create Credentials > OAuth client ID > Desktop app, download JSON and click Import above.",
+        ]
+        for st in steps:
+            guide.add_row(Adw.ActionRow(title=_escape(st)))
+        cred_group.add(guide)
+        page.add(cred_group)
+
+        self._refresh_status()
+
+    def _refresh_status(self):
+        gd = self._win.gdrive
+        if gd.is_signed_in:
+            email = gd.user_email or "Google account"
+            self._status_row.set_title("Connected to Google Drive")
+            self._status_row.set_subtitle(_escape(f"Signed in as {email}"))
+            self._auth_btn.set_label("Sign Out")
+            self._auth_btn.remove_css_class("suggested-action")
+            self._auth_btn.add_css_class("destructive-action")
+        else:
+            self._status_row.set_title("Not Connected")
+            self._status_row.set_subtitle(
+                "Ready to sign in" if gd.is_configured else "Import credentials.json or enter a Client ID first"
+            )
+            self._auth_btn.set_label("Sign in with Google")
+            self._auth_btn.remove_css_class("destructive-action")
+            self._auth_btn.add_css_class("suggested-action")
+
+    def _on_auto_toggled(self, sw: Adw.SwitchRow, _pspec):
+        self._win.config.gdrive_auto_upload = sw.get_active()
+        self._win.config.save()
+
+    def _on_save_creds(self, _btn=None):
+        cid = self._cid_entry.get_text().strip()
+        csec = self._csec_entry.get_text().strip()
+        self._win.config.gdrive_client_id = cid
+        self._win.config.gdrive_client_secret = csec
+        self._win.config.save()
+        self._win.gdrive.configure(cid, csec)
+        self._refresh_status()
+        self._win.toast("Saved Google Drive credentials")
+
+    def _on_import_json(self, _btn):
+        dlg = Gtk.FileDialog(title="Select Google OAuth credentials.json")
+        dlg.open(self._win, None, self._on_json_chosen)
+
+    def _on_json_chosen(self, dlg, result):
+        try:
+            gfile = dlg.open_finish(result)
+        except GLib.Error:
+            return
+        if not gfile or not gfile.get_path():
+            return
+        try:
+            cid, csec = parse_credentials_json(gfile.get_path())
+        except DriveError as exc:
+            show_error_dialog(self, "Invalid Credentials File", str(exc))
+            return
+        self._cid_entry.set_text(cid)
+        self._csec_entry.set_text(csec)
+        self._on_save_creds()
+
+    def _on_auth_clicked(self, _btn):
+        if self._busy:
+            return
+        if self._win.gdrive.is_signed_in:
+            self._win.gdrive.sign_out()
+            self._refresh_status()
+            self._win.toast("Signed out of Google Drive")
+            if self._on_changed:
+                self._on_changed()
+            return
+
+        self._on_save_creds()
+        if not self._win.gdrive.is_configured:
+            show_error_dialog(
+                self,
+                "Credentials Needed",
+                "Import your Google Cloud Desktop credentials.json or enter a Client ID first.",
+            )
+            return
+
+        self._busy = True
+        self._auth_btn.set_sensitive(False)
+        self._auth_spinner.set_visible(True)
+        self._auth_spinner.start()
+        self._status_row.set_subtitle("Waiting for sign-in in your browser...")
+
+        def worker():
+            try:
+                email = self._win.gdrive.sign_in()
+                GLib.idle_add(self._on_signin_done, email, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_signin_done, "", exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_signin_done(self, email: str, err: Exception | None):
+        self._busy = False
+        self._auth_btn.set_sensitive(True)
+        self._auth_spinner.stop()
+        self._auth_spinner.set_visible(False)
+        self._refresh_status()
+        if err:
+            show_error_dialog(self, "Google Sign-In Failed", str(err))
+            return False
+        self._win.toast(f"Connected to Google Drive ({email or 'signed in'})")
+        if self._on_changed:
+            self._on_changed()
+        return False
+
+
+# --------------------------------------------------------------- Update Dialog
+
+
+class UpdateDialog(Adw.PreferencesDialog):
+    """Check for updates on GitHub and auto-pull new commits cleanly."""
+
+    def __init__(self, window, initial_info: UpdateInfo | None = None):
+        super().__init__()
+        self._win = window
+        self._info: UpdateInfo | None = initial_info
+        self._busy = False
+        self._commit_rows: list[Gtk.Widget] = []
+
+        self.set_title("Software Updates")
+        self.set_content_width(580)
+        self.set_content_height(480)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        self._status_group = Adw.PreferencesGroup(
+            title="Update Status",
+            description="Checks GitHub for new commits on your current branch or newer releases.",
+        )
+        self._status_row = Adw.ActionRow(title="Ready to check for updates")
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_valign(Gtk.Align.CENTER)
+        self._spinner.set_visible(False)
+        self._status_row.add_suffix(self._spinner)
+
+        self._check_btn = Gtk.Button(label="Check Now")
+        self._check_btn.set_valign(Gtk.Align.CENTER)
+        self._check_btn.connect("clicked", lambda *_: self._check_now())
+        self._status_row.add_suffix(self._check_btn)
+
+        self._apply_btn = Gtk.Button(label="Update & Restart")
+        self._apply_btn.add_css_class("suggested-action")
+        self._apply_btn.set_valign(Gtk.Align.CENTER)
+        self._apply_btn.set_visible(False)
+        self._apply_btn.connect("clicked", lambda *_: self._apply_now())
+        self._status_row.add_suffix(self._apply_btn)
+        self._status_group.add(self._status_row)
+        page.add(self._status_group)
+
+        self._changes_group = Adw.PreferencesGroup(title="Incoming Changes")
+        self._changes_group.set_visible(False)
+        page.add(self._changes_group)
+
+        prefs = Adw.PreferencesGroup(title="Automatic Updates")
+        chk_sw = Adw.SwitchRow(
+            title="Check for updates on startup",
+            subtitle="Quietly checks GitHub in the background when you open the app",
+        )
+        chk_sw.set_active(self._win.config.auto_check_updates)
+        chk_sw.connect("notify::active", self._on_toggle_check)
+        prefs.add(chk_sw)
+
+        pull_sw = Adw.SwitchRow(
+            title="Auto-pull updates when available",
+            subtitle="Automatically fast-forward git updates on startup if your working tree is clean",
+        )
+        pull_sw.set_active(self._win.config.auto_pull_updates)
+        pull_sw.connect("notify::active", self._on_toggle_pull)
+        prefs.add(pull_sw)
+        page.add(prefs)
+
+        if initial_info is not None:
+            self._render_info(initial_info)
+        else:
+            self._check_now()
+
+    def _on_toggle_check(self, sw: Adw.SwitchRow, _pspec):
+        self._win.config.auto_check_updates = sw.get_active()
+        self._win.config.save()
+
+    def _on_toggle_pull(self, sw: Adw.SwitchRow, _pspec):
+        self._win.config.auto_pull_updates = sw.get_active()
+        self._win.config.save()
+
+    def _check_now(self):
+        if self._busy:
+            return
+        self._busy = True
+        self._check_btn.set_sensitive(False)
+        self._apply_btn.set_visible(False)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._status_row.set_title("Checking for updates...")
+        self._status_row.set_subtitle("")
+
+        def worker():
+            try:
+                info = check_for_updates()
+                GLib.idle_add(self._on_check_done, info, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_check_done, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_check_done(self, info: UpdateInfo | None, err: Exception | None):
+        self._busy = False
+        self._check_btn.set_sensitive(True)
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        if err:
+            self._status_row.set_title("Update check failed")
+            self._status_row.set_subtitle(_escape(str(err)))
+            return False
+        self._render_info(info)
+        return False
+
+    def _render_info(self, info: UpdateInfo):
+        self._info = info
+        for r in self._commit_rows:
+            self._changes_group.remove(r)
+        self._commit_rows.clear()
+
+        if info.available:
+            self._status_row.set_title(_escape(f"Update available: {info.latest_version}"))
+            self._status_row.set_subtitle(_escape(f"Current: {info.current_version} · {info.summary}"))
+            self._apply_btn.set_label("Pull Update & Restart" if info.mode == "git" else "Open Release Page")
+            self._apply_btn.set_visible(True)
+        else:
+            self._status_row.set_title("Up to date")
+            self._status_row.set_subtitle(_escape(f"{info.current_version} · {info.summary}"))
+            self._apply_btn.set_visible(False)
+
+        if info.commits:
+            self._changes_group.set_visible(True)
+            for line in info.commits:
+                r = Adw.ActionRow(title=_escape(line))
+                self._changes_group.add(r)
+                self._commit_rows.append(r)
+        else:
+            self._changes_group.set_visible(False)
+
+    def _apply_now(self):
+        if self._busy or not self._info:
+            return
+        if self._info.mode != "git":
+            if self._info.release_url:
+                open_uri(self._info.release_url)
+            return
+
+        self._busy = True
+        self._apply_btn.set_sensitive(False)
+        self._check_btn.set_sensitive(False)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._status_row.set_title("Pulling latest update...")
+
+        info = self._info
+
+        def worker():
+            try:
+                msg = apply_git_update(info)
+                GLib.idle_add(self._on_apply_done, msg, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_apply_done, "", exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_apply_done(self, msg: str, err: Exception | None):
+        self._busy = False
+        self._apply_btn.set_sensitive(True)
+        self._check_btn.set_sensitive(True)
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        if err:
+            show_error_dialog(self, "Update Failed", str(err))
+            return False
+
+        dlg = Adw.AlertDialog(
+            heading="Update Installed",
+            body=f"{msg}\n\nRestart Steam Save Finder now to use the updated version?",
+        )
+        dlg.add_response("later", "Later")
+        dlg.add_response("restart", "Restart Now")
+        dlg.set_response_appearance("restart", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("restart")
+
+        def on_resp(_d, resp):
+            if resp == "restart":
+                self._win.close()
+                restart_app()
+            else:
+                self.close()
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
         return False
