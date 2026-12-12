@@ -307,6 +307,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._selected: Game | None = None
         self._detail_gen = 0
         self._filter_mode = "all"  # all | steam | shortcut | proton | native
+        self._device_filter = "all"  # all | local | <device_key>
+        self._device_keys: list[str] = ["all", "local"]
         self._drive_filter = "all"  # "all" or mount path
         self._drive_keys: list[str] = ["all"]
         self._updating_manifest = False
@@ -422,7 +424,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._chip_buttons: dict[str, Gtk.ToggleButton] = {}
         first_chip = None
         for key, label in (("all", "All"), ("steam", "Steam"), ("shortcut", "Non-Steam"),
-                           ("proton", "Proton"), ("native", "Native"), ("remote", "Remote")):
+                           ("proton", "Proton"), ("native", "Native")):
             btn = Gtk.ToggleButton(label=label)
             if first_chip is None:
                 first_chip = btn
@@ -433,6 +435,13 @@ class MainWindow(Adw.ApplicationWindow):
             chip_box.append(btn)
             self._chip_buttons[key] = btn
         tools.append(chip_scroll)
+
+        # Device dropdown (shown whenever remote devices are paired)
+        self._device_dd = Gtk.DropDown.new_from_strings(["All Devices", "This PC"])
+        self._device_dd.set_hexpand(True)
+        self._device_dd.connect("notify::selected", self._on_device_changed)
+        self._device_dd.set_visible(bool(self.get_saved_devices()))
+        tools.append(self._device_dd)
 
         # Drive & Sort row
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -712,6 +721,29 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             r["pic"].set_paintable(None)
             r["thumb_stack"].set_visible_child_name("ph")
+            if game.is_remote:
+                slots = getattr(game, "remote_art_slots", []) or []
+                slot = "header" if "header" in slots else ("hero" if "hero" in slots else ("portrait" if "portrait" in slots else ""))
+                if slot:
+                    self._fetch_remote_thumb_async(game, slot, r, token)
+
+    def _fetch_remote_thumb_async(self, game: Game, slot: str, refs: dict, token: int):
+        def worker():
+            path = RemoteAgentClient(game.remote_device).fetch_art(game.kind, game.appid, slot)
+            if not path:
+                return
+            game.art[slot] = path
+            GLib.idle_add(self._on_remote_thumb_ready, path, refs, token)
+
+        self._pool.submit(worker)
+
+    def _on_remote_thumb_ready(self, path: str, refs: dict, token: int):
+        if refs["bind_token"] != token:
+            return False
+        tex = self.images.get(path, 192, 90, lambda t, tok=token, r=refs: self._apply_thumb(r, tok, t))
+        if tex is not None:
+            self._apply_thumb(refs, token, tex)
+        return False
 
     @staticmethod
     def _apply_thumb(refs, token, texture):
@@ -745,6 +777,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_scan_finished(self, on_done, check_manifest: bool):
         self._all_games = list(self.scanner.games)
+        self._rebuild_device_dropdown()
         self._rebuild_drive_dropdown()
         self._apply_filters()
 
@@ -780,6 +813,8 @@ class MainWindow(Adw.ApplicationWindow):
         devices = self.get_saved_devices()
         if not devices:
             self._remote_games = []
+            self._rebuild_device_dropdown()
+            self._rebuild_drive_dropdown()
             self._apply_filters()
             return
 
@@ -789,7 +824,11 @@ class MainWindow(Adw.ApplicationWindow):
                 try:
                     raw_games = RemoteAgentClient(dev).list_games(include_tools=False)
                     for rg in raw_games:
-                        fetched.append(game_from_remote_dict(rg, dev))
+                        g = game_from_remote_dict(rg, dev)
+                        # Reuse local Steam librarycache art if available (zero network)
+                        if g.kind == "steam":
+                            g.art.update(self.scanner._library_cache_art(g.appid))
+                        fetched.append(g)
                 except Exception:
                     continue
             GLib.idle_add(self._on_remote_games_loaded, fetched)
@@ -798,6 +837,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_remote_games_loaded(self, games: list[Game]):
         self._remote_games = games
+        self._rebuild_device_dropdown()
+        self._rebuild_drive_dropdown()
         self._apply_filters()
         return False
 
@@ -867,11 +908,61 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     # --------------------------------------------------------------- filtering
+    @staticmethod
+    def _dev_key(dev: RemoteDevice) -> str:
+        return dev.device_id or f"{dev.host}:{dev.port}"
+
+    def _rebuild_device_dropdown(self):
+        saved = self.get_saved_devices()
+        has_remote = bool(saved or self._remote_games)
+        self._device_dd.set_visible(has_remote)
+        if not has_remote:
+            self._device_filter = "all"
+            self._device_keys = ["all", "local"]
+            return
+
+        local_count = sum(1 for g in self._all_games if self.config.show_tools or not g.is_tool)
+        remote_counts: dict[str, int] = {}
+        dev_names: dict[str, str] = {}
+        for d in saved:
+            k = self._dev_key(d)
+            dev_names[k] = d.name
+            remote_counts[k] = 0
+        for g in self._remote_games:
+            k = self._dev_key(g.remote_device)
+            dev_names.setdefault(k, g.remote_device.name)
+            remote_counts[k] = remote_counts.get(k, 0) + 1
+
+        keys = ["all", "local"]
+        labels = [
+            f"All Devices ({local_count + len(self._remote_games)})",
+            f"This PC ({local_count})",
+        ]
+        for k in sorted(dev_names.keys(), key=lambda dk: dev_names[dk].lower()):
+            keys.append(k)
+            labels.append(f"{dev_names[k]} ({remote_counts.get(k, 0)})")
+
+        prev = self._device_filter
+        self._device_keys = keys
+        self._device_dd.set_model(Gtk.StringList.new(labels))
+        if prev in keys:
+            self._device_dd.set_selected(keys.index(prev))
+        else:
+            self._device_filter = "all"
+            self._device_dd.set_selected(0)
+
+    def _active_device_games(self) -> list[Game]:
+        show_tools = self.config.show_tools
+        local_base = [g for g in self._all_games if show_tools or not g.is_tool]
+        if self._device_filter == "local":
+            return local_base
+        if self._device_filter == "all":
+            return local_base + list(self._remote_games)
+        return [g for g in self._remote_games if self._dev_key(g.remote_device) == self._device_filter]
+
     def _rebuild_drive_dropdown(self):
         mounts: dict[str, int] = {}
-        for g in self._all_games:
-            if g.is_tool and not self.config.show_tools:
-                continue
+        for g in self._active_device_games():
             mp = g.library.mount if g.library and g.library.mount else "/"
             mounts[mp] = mounts.get(mp, 0) + 1
 
@@ -897,25 +988,18 @@ class MainWindow(Adw.ApplicationWindow):
         mode = self._filter_mode
         drv = self._drive_filter
 
-        local_base = [g for g in self._all_games if show_tools or not g.is_tool]
-        base = list(self._remote_games) if mode == "remote" else (local_base + list(self._remote_games))
+        base = self._active_device_games()
         filtered = []
         for g in base:
-            if mode == "remote":
-                if not g.is_remote:
-                    continue
-            else:
-                if mode == "steam" and g.kind != "steam":
-                    continue
-                if mode == "shortcut" and g.kind != "shortcut":
-                    continue
-                if mode == "proton" and g.runtime != "proton":
-                    continue
-                if mode == "native" and g.runtime != "native":
-                    continue
+            if mode == "steam" and g.kind != "steam":
+                continue
+            if mode == "shortcut" and g.kind != "shortcut":
+                continue
+            if mode == "proton" and g.runtime != "proton":
+                continue
+            if mode == "native" and g.runtime != "native":
+                continue
             if drv != "all":
-                if g.is_remote:
-                    continue
                 gmp = g.library.mount if g.library and g.library.mount else "/"
                 if gmp != drv:
                     continue
@@ -974,6 +1058,13 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_chip_toggled(self, btn: Gtk.ToggleButton, key: str):
         if btn.get_active():
             self._filter_mode = key
+            self._apply_filters()
+
+    def _on_device_changed(self, dd: Gtk.DropDown, _pspec):
+        idx = dd.get_selected()
+        if 0 <= idx < len(self._device_keys):
+            self._device_filter = self._device_keys[idx]
+            self._rebuild_drive_dropdown()
             self._apply_filters()
 
     def _on_drive_changed(self, dd: Gtk.DropDown, _pspec):
@@ -1136,6 +1227,31 @@ class MainWindow(Adw.ApplicationWindow):
             if tex:
                 hero_pic.set_paintable(tex)
             overlay.add_overlay(hero_pic)
+        elif game.is_remote:
+            slots = getattr(game, "remote_art_slots", []) or []
+            slot = "hero" if "hero" in slots else ("header" if "header" in slots else "")
+            if slot:
+                hero_pic = Gtk.Picture(hexpand=True, vexpand=True)
+                hero_pic.set_content_fit(Gtk.ContentFit.COVER)
+                hero_pic.set_size_request(-1, 210)
+                overlay.add_overlay(hero_pic)
+
+                def _fetch_hero():
+                    p = RemoteAgentClient(game.remote_device).fetch_art(game.kind, game.appid, slot)
+                    if not p:
+                        return
+                    game.art[slot] = p
+                    GLib.idle_add(
+                        lambda: (
+                            self.images.get(
+                                p, 0, 0,
+                                lambda t, pic=hero_pic, g=gen: pic.set_paintable(t) if t and self._detail_gen == g else None,
+                            ),
+                            False,
+                        )[1]
+                    )
+
+                self._pool.submit(_fetch_hero)
 
         shade = Gtk.Box(hexpand=True, vexpand=True)
         shade.add_css_class("hero-shade")

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from .agent import DEFAULT_AGENT_PORT, DISCOVERY_PORT, DISCOVERY_PROBE
 from .backup import BackupManager, OperationResult, SaveOperationError, _apply_staged_directory, _validate_zip_member
-from .manifest import normalize, normalize_loose
+from .manifest import CACHE_DIR, normalize, normalize_loose
 from .saves import SaveLocation, SaveReport
 from .steam import Game, Library
 
@@ -189,6 +189,47 @@ class RemoteAgentClient:
             timeout=120,
         )
 
+    def fetch_art(self, kind: str, appid: int, slot: str) -> str:
+        """Download a remote game's artwork into the local disk cache and return its local path."""
+        cache_dir = os.path.join(CACHE_DIR, "remote_art")
+        dev_tag = (self.device.device_id or self.device.host).replace(":", "_").replace("/", "_")
+        prefix = f"{dev_tag}_{kind}_{appid}_{slot}"
+        if os.path.isdir(cache_dir):
+            for ext in (".jpg", ".png", ".webp", ".jpeg"):
+                existing = os.path.join(cache_dir, prefix + ext)
+                if os.path.isfile(existing):
+                    return existing
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/games/{kind}/{appid}/art/{slot}",
+            headers=self._headers(),
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                ext = ".png" if "png" in ctype else (".webp" if "webp" in ctype else ".jpg")
+                data = resp.read()
+        except Exception:
+            return ""
+        if not data:
+            return ""
+
+        os.makedirs(cache_dir, exist_ok=True)
+        dest = os.path.join(cache_dir, prefix + ext)
+        fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".tmp_art_")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, dest)
+            return dest
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return ""
+
     def push_folder(
         self,
         local_folder: str,
@@ -357,7 +398,7 @@ def game_from_remote_dict(d: dict, device: RemoteDevice) -> Game:
     """Convert an agent /api/games entry into a Game tagged with remote_device."""
     mount = str(d.get("mount") or "")
     lib = Library(path=str(d.get("install_dir") or ""), source="remote", online=True, mount=mount) if mount else None
-    return Game(
+    g = Game(
         kind=str(d.get("kind") or "steam"),
         appid=int(d.get("appid") or 0),
         name=str(d.get("name") or f"App {d.get('appid', 0)}"),
@@ -371,6 +412,8 @@ def game_from_remote_dict(d: dict, device: RemoteDevice) -> Game:
         is_tool=bool(d.get("is_tool", False)),
         remote_device=device,
     )
+    g.remote_art_slots = list(d.get("art_slots") or [])
+    return g
 
 
 def report_from_remote_dict(data: dict) -> SaveReport:

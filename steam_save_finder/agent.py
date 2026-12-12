@@ -102,6 +102,7 @@ def _serialize_game(g: Game) -> dict:
         "last_played": g.last_played,
         "is_tool": g.is_tool,
         "has_prefix": bool(g.prefix),
+        "art_slots": sorted(g.art.keys()),
     }
 
 
@@ -305,6 +306,41 @@ class AgentServer:
                     return
 
                 parts = [p for p in path.split("/") if p]
+                # /api/games/<kind>/<appid>/art/<slot>
+                if len(parts) == 6 and parts[0] == "api" and parts[1] == "games" and parts[4] == "art":
+                    kind, appid_s, slot = parts[2], parts[3], parts[5]
+                    if not appid_s.isdigit() or slot not in ("header", "hero", "portrait", "logo", "icon"):
+                        self._send_json(400, {"error": "Invalid artwork request"})
+                        return
+                    game = agent.find_game(kind, int(appid_s))
+                    if not game:
+                        self._send_json(404, {"error": "Game not found"})
+                        return
+                    art_path = game.art.get(slot)
+                    if not art_path or not os.path.isfile(art_path):
+                        self._send_json(404, {"error": "Artwork not available"})
+                        return
+                    ext = os.path.splitext(art_path)[1].lower()
+                    ctype = {
+                        ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg",
+                        ".png": "image/png",
+                        ".webp": "image/webp",
+                        ".ico": "image/x-icon",
+                    }.get(ext, "application/octet-stream")
+                    try:
+                        size = os.path.getsize(art_path)
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("Cache-Control", "max-age=86400")
+                        self.end_headers()
+                        with open(art_path, "rb") as fh:
+                            shutil.copyfileobj(fh, self.wfile)
+                    except OSError:
+                        self._send_json(500, {"error": "Could not read artwork file"})
+                    return
+
                 # /api/games/<kind>/<appid>/<action>
                 if len(parts) == 5 and parts[0] == "api" and parts[1] == "games":
                     kind, appid_s, action = parts[2], parts[3], parts[4]
