@@ -1831,18 +1831,26 @@ class DeviceSyncDialog(QDialog):
     _sync_done = Signal(str, object)
     _rbk_done = Signal(object, object, object)
 
-    def __init__(self, window, local_game: Game, local_report: SaveReport):
+    def __init__(
+        self,
+        window,
+        local_game: Game,
+        local_report: SaveReport,
+        initial_device: RemoteDevice | None = None,
+        initial_direction: int = 0,
+    ):
         super().__init__(window)
         self._win = window
         self._game = local_game
         self._report = local_report
+        self._initial_device = initial_device
         self._busy = False
         self._devices: list[RemoteDevice] = []
         self._remote_games: list[tuple[dict, str]] = []
         self._remote_locs: list[dict] = []
 
         self.setWindowTitle(f"Device Sync - {local_game.name}")
-        self.resize(690, 600)
+        self.resize(760, 660)
         self._games_loaded.connect(self._on_remote_games)
         self._saves_loaded.connect(self._on_remote_saves)
         self._sync_done.connect(self._on_sync_done)
@@ -1881,6 +1889,8 @@ class DeviceSyncDialog(QDialog):
         l2.addWidget(t2)
         self._dir_combo = QComboBox()
         self._dir_combo.addItems(["Push: This PC -> Remote Device", "Pull: Remote Device -> This PC"])
+        if initial_direction in (0, 1):
+            self._dir_combo.setCurrentIndex(initial_direction)
         self._dir_combo.currentIndexChanged.connect(lambda _i: self._update_btn_label())
         l2.addWidget(self._dir_combo)
         self._rgame_combo = QComboBox()
@@ -1903,15 +1913,30 @@ class DeviceSyncDialog(QDialog):
         ]
         self._local_combo = QComboBox()
         for l in self._local_locs:
-            self._local_combo.addItem(f"{pretty_path(l.path)} ({'exists' if l.folder_exists else 'will create'})")
+            short = os.path.basename(l.path.rstrip("\\/")) or l.path
+            self._local_combo.addItem(f"{short} ({l.files} files)" if l.folder_exists else f"{short} (will create)")
         if not self._local_locs:
             self._local_combo.addItem("No local save folder detected")
+        self._local_combo.currentIndexChanged.connect(lambda _i: self._update_path_previews())
         l3.addWidget(QLabel("Local folder:"))
         l3.addWidget(self._local_combo)
 
+        self._local_path_lbl = QLabel("")
+        self._local_path_lbl.setProperty("mono", True)
+        self._local_path_lbl.setWordWrap(True)
+        self._local_path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        l3.addWidget(self._local_path_lbl)
+
         self._remote_combo = QComboBox()
+        self._remote_combo.currentIndexChanged.connect(lambda _i: self._update_path_previews())
         l3.addWidget(QLabel("Remote folder:"))
         l3.addWidget(self._remote_combo)
+
+        self._remote_path_lbl = QLabel("")
+        self._remote_path_lbl.setProperty("mono", True)
+        self._remote_path_lbl.setWordWrap(True)
+        self._remote_path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        l3.addWidget(self._remote_path_lbl)
         root.addWidget(c3)
 
         # Safety options
@@ -1944,19 +1969,33 @@ class DeviceSyncDialog(QDialog):
         root.addLayout(foot)
 
         self._reload_devices()
+        self._update_btn_label()
+        self._update_path_previews()
 
     def _open_devices(self):
         RemoteDevicesDialog(self._win).exec()
         self._reload_devices()
+        self._update_btn_label()
+        self._update_path_previews()
 
     def _reload_devices(self):
         self._devices = self._win.get_saved_devices()
         self._dev_combo.blockSignals(True)
         self._dev_combo.clear()
-        for d in self._devices:
+        sel_idx = 0
+        want_key = (
+            (self._initial_device.device_id or f"{self._initial_device.host}:{self._initial_device.port}")
+            if self._initial_device
+            else ""
+        )
+        for i, d in enumerate(self._devices):
             self._dev_combo.addItem(f"{d.name} ({d.host}:{d.port})")
+            if want_key and (d.device_id or f"{d.host}:{d.port}") == want_key:
+                sel_idx = i
         if not self._devices:
             self._dev_combo.addItem("No devices paired - click Manage Devices")
+        else:
+            self._dev_combo.setCurrentIndex(sel_idx)
         self._dev_combo.blockSignals(False)
         self._load_remote_games()
 
@@ -2037,10 +2076,33 @@ class DeviceSyncDialog(QDialog):
         locs = [l for l in (data.get("locations") or []) if not l.get("is_config_only")] or (data.get("locations") or [])
         self._remote_locs = locs
         for l in locs:
-            lbl = f"{l['path']} ({l.get('files', 0)} files)" if l.get("matched") else f"{l['path']} (will create)"
+            short = os.path.basename(l["path"].rstrip("\\/")) or l["path"]
+            lbl = f"{short} ({l.get('files', 0)} files)" if l.get("matched") else f"{short} (will create)"
             self._remote_combo.addItem(lbl)
         if not locs:
             self._remote_combo.addItem("No save folders detected on remote device")
+        self._update_path_previews()
+
+    def _update_path_previews(self):
+        li = self._local_combo.currentIndex()
+        if 0 <= li < len(self._local_locs):
+            loc = self._local_locs[li]
+            meta = f"{loc.files:,} files · {format_bytes(loc.size)}" if loc.folder_exists else "will be created on pull"
+            self._local_path_lbl.setText(f"{pretty_path(loc.path)}  ({meta})")
+        else:
+            self._local_path_lbl.setText("No local save folder detected")
+
+        ri = self._remote_combo.currentIndex()
+        if 0 <= ri < len(self._remote_locs):
+            rl = self._remote_locs[ri]
+            meta = (
+                f"{rl.get('files', 0):,} files · {format_bytes(rl.get('size', 0))}"
+                if rl.get("matched")
+                else "will be created on push"
+            )
+            self._remote_path_lbl.setText(f"{rl['path']}  ({meta})")
+        else:
+            self._remote_path_lbl.setText("No remote save folder selected")
 
     def _update_btn_label(self):
         self._sync_btn.setText("Push Saves" if self._dir_combo.currentIndex() == 0 else "Pull Saves")
@@ -2140,3 +2202,221 @@ class DeviceSyncDialog(QDialog):
         self._win.toast(msg)
         QMessageBox.information(self, "Sync Complete", msg)
         self.accept()
+
+
+# ------------------------------------------------------- Remote Backups Dialog
+
+
+class RemoteBackupsDialog(QDialog):
+    _listed = Signal(object, object)
+    _created = Signal(object, object)
+    _restored = Signal(object, object)
+
+    def __init__(self, window, remote_game: Game):
+        super().__init__(window)
+        self._win = window
+        self._game = remote_game
+        self._device: RemoteDevice = remote_game.remote_device
+        self._busy = False
+
+        self.setWindowTitle(f"Remote Backups ({self._device.name}) - {remote_game.name}")
+        self.resize(690, 560)
+        self._listed.connect(self._on_listed)
+        self._created.connect(self._on_created)
+        self._restored.connect(self._on_restored)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # Create backup card
+        c1 = QFrame()
+        c1.setProperty("card", True)
+        l1 = QVBoxLayout(c1)
+        l1.setContentsMargins(16, 14, 16, 14)
+        l1.setSpacing(8)
+        t1 = QLabel(f"Create Backup on {self._device.name}")
+        t1.setProperty("heading", True)
+        l1.addWidget(t1)
+        row = QHBoxLayout()
+        self._note_edit = QLineEdit()
+        self._note_edit.setPlaceholderText("Optional label / note...")
+        self._create_btn = QPushButton("Create Remote Backup")
+        self._create_btn.setProperty("primary", True)
+        self._create_btn.clicked.connect(self._create_backup)
+        row.addWidget(self._note_edit, 1)
+        row.addWidget(self._create_btn)
+        l1.addLayout(row)
+        root.addWidget(c1)
+
+        # Existing remote backups card
+        c2 = QFrame()
+        c2.setProperty("card", True)
+        l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(16, 14, 16, 14)
+        l2.setSpacing(10)
+        hdr = QHBoxLayout()
+        t2 = QLabel(f"Saved Backups on {self._device.name}")
+        t2.setProperty("heading", True)
+        hdr.addWidget(t2, 1)
+        ref = QPushButton("Refresh")
+        ref.clicked.connect(self._refresh)
+        hdr.addWidget(ref)
+        l2.addLayout(hdr)
+
+        self._list_box = QVBoxLayout()
+        self._list_box.setSpacing(8)
+        l2.addLayout(self._list_box)
+        root.addWidget(c2, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        root.addLayout(foot)
+
+        self._refresh()
+
+    def _refresh(self):
+        _clear_layout(self._list_box)
+        lbl = QLabel(f"Loading backups from {self._device.name}...")
+        lbl.setProperty("dim", True)
+        self._list_box.addWidget(lbl)
+
+        def worker():
+            try:
+                recs = RemoteAgentClient(self._device).list_backups(self._game.kind, self._game.appid)
+                self._listed.emit(recs, None)
+            except Exception as exc:
+                self._listed.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_listed(self, recs: list[dict] | None, err: Exception | None):
+        _clear_layout(self._list_box)
+        if err:
+            lbl = QLabel(f"Could not load remote backups: {err}")
+            lbl.setProperty("dim", True)
+            lbl.setWordWrap(True)
+            self._list_box.addWidget(lbl)
+            return
+        if not recs:
+            lbl = QLabel("No backups saved on the remote device yet.")
+            lbl.setProperty("dim", True)
+            self._list_box.addWidget(lbl)
+            return
+
+        for rec in recs:
+            rf = QFrame()
+            rf.setStyleSheet("QFrame { background-color: #1c1e26; border: 1px solid #2e3140; border-radius: 8px; }")
+            row = QHBoxLayout(rf)
+            row.setContentsMargins(12, 10, 12, 10)
+            col = QVBoxLayout()
+            t_parts = [format_timestamp(float(rec.get("created_at") or 0))]
+            if rec.get("note"):
+                t_parts.append(str(rec["note"]))
+            elif rec.get("auto_safety"):
+                t_parts.append("Automatic safety backup")
+            tl = QLabel(" - ".join(t_parts))
+            tl.setStyleSheet("font-weight: 600; border: none; background: transparent;")
+            sl = QLabel(
+                f"{int(rec.get('total_files') or 0):,} files · "
+                f"{format_bytes(int(rec.get('total_size') or 0))} ({format_bytes(int(rec.get('archive_size') or 0))} zipped)"
+            )
+            sl.setProperty("dim", True)
+            sl.setStyleSheet("border: none; background: transparent;")
+            col.addWidget(tl)
+            col.addWidget(sl)
+            row.addLayout(col, 1)
+
+            rst = QPushButton("Restore")
+            rst.setProperty("primary", True)
+            rst.clicked.connect(lambda _c=False, r=rec: self._confirm_restore(r))
+            row.addWidget(rst)
+            self._list_box.addWidget(rf)
+
+    def _create_backup(self):
+        if self._busy:
+            return
+        self._busy = True
+        self._create_btn.setEnabled(False)
+        note = self._note_edit.text().strip()
+
+        def worker():
+            try:
+                res = RemoteAgentClient(self._device).create_backup(self._game.kind, self._game.appid, note=note)
+                self._created.emit(res, None)
+            except Exception as exc:
+                self._created.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_created(self, res: dict | None, err: Exception | None):
+        self._busy = False
+        self._create_btn.setEnabled(True)
+        if err:
+            QMessageBox.critical(self, "Remote Backup Failed", str(err))
+            return
+        self._note_edit.clear()
+        self._win.toast(f"Backed up {res.get('total_files', 0)} file(s) on {self._device.name}")
+        self._refresh()
+
+    def _confirm_restore(self, rec: dict):
+        if self._busy:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Restore Backup on {self._device.name}?")
+        dlg.resize(480, 210)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 18, 18, 18)
+        msg = QLabel(f"Restore {rec.get('total_files', 0)} file(s) from {rec.get('id')} onto {self._device.name}?")
+        msg.setWordWrap(True)
+        lay.addWidget(msg)
+        safety_chk = QCheckBox("Create automatic safety backup on remote device first")
+        safety_chk.setChecked(True)
+        clean_chk = QCheckBox("Clean replace destination folder")
+        clean_chk.setChecked(False)
+        lay.addWidget(safety_chk)
+        lay.addWidget(clean_chk)
+        lay.addStretch(1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        c_btn = QPushButton("Cancel")
+        c_btn.clicked.connect(dlg.reject)
+        ok_btn = QPushButton("Restore")
+        ok_btn.setProperty("primary", True)
+        ok_btn.clicked.connect(dlg.accept)
+        btns.addWidget(c_btn)
+        btns.addWidget(ok_btn)
+        lay.addLayout(btns)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._busy = True
+
+            def worker():
+                try:
+                    res = RemoteAgentClient(self._device).restore_backup(
+                        self._game.kind,
+                        self._game.appid,
+                        rec["id"],
+                        clean_replace=clean_chk.isChecked(),
+                        safety_backup=safety_chk.isChecked(),
+                    )
+                    self._restored.emit(res, None)
+                except Exception as exc:
+                    self._restored.emit(None, exc)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _on_restored(self, res: dict | None, err: Exception | None):
+        self._busy = False
+        if err:
+            QMessageBox.critical(self, "Remote Restore Failed", str(err))
+            return
+        self._refresh()
+        msg = f"Restored {res.get('files_copied', 0)} file(s) on {self._device.name}."
+        if res.get("safety_backup"):
+            msg += f"\nSafety backup: {res['safety_backup']}"
+        self._win.toast(msg.splitlines()[0])
+        QMessageBox.information(self, "Remote Restore Complete", msg)

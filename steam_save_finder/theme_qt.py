@@ -209,6 +209,15 @@ QLabel[badge="steam"] {
     font-weight: 700;
 }
 
+QLabel[badge="remote"] {
+    background-color: rgba(0, 180, 216, 0.22);
+    color: #48cae4;
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
 QLabel[badge="nonsteam"] {
     background-color: rgba(230, 97, 0, 0.22);
     color: #ff9a4d;

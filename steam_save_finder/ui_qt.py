@@ -40,6 +40,7 @@ from .dialogs_qt import (
     DeviceSyncDialog,
     GoogleDriveDialog,
     LibrariesDialog,
+    RemoteBackupsDialog,
     RemoteDevicesDialog,
     TransferDialog,
     UpdateDialog,
@@ -47,7 +48,7 @@ from .dialogs_qt import (
 from .gdrive import GoogleDriveClient
 from .manifest import Manifest
 from .platform_win import IS_WINDOWS, system_drive_root
-from .remote import RemoteDevice
+from .remote import RemoteAgentClient, RemoteDevice, game_from_remote_dict, report_from_remote_dict
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport, SaveResolver
 from .steam import Game, SteamScanner
 from .theme_qt import GRADIENT_COLORS, STYLESHEET
@@ -187,6 +188,8 @@ class HeroBanner(QFrame):
 
         badges = QHBoxLayout()
         badges.setSpacing(6)
+        if game.is_remote:
+            badges.addWidget(_badge(f"Remote · {game.remote_device.name}", "remote"))
         badges.addWidget(_badge("Steam" if game.kind == "steam" else "Non-Steam", "steam" if game.kind == "steam" else "nonsteam"))
         if game.runtime == "windows":
             badges.addWidget(_badge("Windows", "windows"))
@@ -264,6 +267,7 @@ class MainWindow(QMainWindow):
     _quick_jump_done = Signal(object, object)
     _import_resolved = Signal(object, object, object)
     _update_found = Signal(object, bool)
+    _remote_games_loaded = Signal(object)
 
     def __init__(self, app_icon: QIcon):
         super().__init__()
@@ -285,6 +289,7 @@ class MainWindow(QMainWindow):
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssf-qt")
 
         self._all_games: list[Game] = []
+        self._remote_games: list[Game] = []
         self._filtered_games: list[Game] = []
         self._reports: dict[str, SaveReport] = {}
         self._thumb_cache: dict[str, QPixmap] = {}
@@ -303,6 +308,7 @@ class MainWindow(QMainWindow):
         self._quick_jump_done.connect(self._on_quick_jump_resolved)
         self._import_resolved.connect(self._on_import_resolved)
         self._update_found.connect(self._on_update_found)
+        self._remote_games_loaded.connect(self._on_remote_games_loaded)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -407,6 +413,7 @@ class MainWindow(QMainWindow):
         chip_defs = [("all", "All"), ("steam", "Steam"), ("shortcut", "Non-Steam")]
         if not IS_WINDOWS:
             chip_defs += [("proton", "Proton"), ("native", "Native")]
+        chip_defs.append(("remote", "Remote"))
         for key, label in chip_defs:
             btn = QPushButton(label)
             btn.setCheckable(True)
@@ -534,6 +541,30 @@ class MainWindow(QMainWindow):
             self.update_manifest(force=False)
         if check_manifest and self.config.auto_check_updates:
             self._check_updates_background()
+        self._refresh_remote_games()
+
+    def _refresh_remote_games(self):
+        devices = self.get_saved_devices()
+        if not devices:
+            self._remote_games = []
+            self._apply_filters()
+            return
+
+        def worker():
+            fetched: list[Game] = []
+            for dev in devices:
+                try:
+                    for rg in RemoteAgentClient(dev).list_games(include_tools=False):
+                        fetched.append(game_from_remote_dict(rg, dev))
+                except Exception:
+                    continue
+            self._remote_games_loaded.emit(fetched)
+
+        self._pool.submit(worker)
+
+    def _on_remote_games_loaded(self, games: list[Game]):
+        self._remote_games = games
+        self._apply_filters()
 
     def _check_updates_background(self):
         def worker():
@@ -630,18 +661,25 @@ class MainWindow(QMainWindow):
         mode = self._filter_mode
         drv = self._drive_filter
 
-        base = [g for g in self._all_games if show_tools or not g.is_tool]
+        local_base = [g for g in self._all_games if show_tools or not g.is_tool]
+        base = list(self._remote_games) if mode == "remote" else (local_base + list(self._remote_games))
         filtered = []
         for g in base:
-            if mode == "steam" and g.kind != "steam":
-                continue
-            if mode == "shortcut" and g.kind != "shortcut":
-                continue
-            if mode == "proton" and g.runtime != "proton":
-                continue
-            if mode == "native" and g.runtime != "native":
-                continue
+            if mode == "remote":
+                if not g.is_remote:
+                    continue
+            else:
+                if mode == "steam" and g.kind != "steam":
+                    continue
+                if mode == "shortcut" and g.kind != "shortcut":
+                    continue
+                if mode == "proton" and g.runtime != "proton":
+                    continue
+                if mode == "native" and g.runtime != "native":
+                    continue
             if drv != "all":
+                if g.is_remote:
+                    continue
                 gmp = g.library.mount if g.library and g.library.mount else system_drive_root()
                 if gmp.upper() != drv.upper():
                     continue
@@ -657,6 +695,8 @@ class MainWindow(QMainWindow):
                             g.install_dir,
                             g.library.mount if g.library else "",
                             g.category,
+                            g.remote_device.name if g.is_remote else "",
+                            "remote" if g.is_remote else "",
                         ],
                     )
                 ).lower()
@@ -736,17 +776,22 @@ class MainWindow(QMainWindow):
         id_lbl.setProperty("dim", True)
         meta.addWidget(id_lbl)
         meta.addWidget(_badge("Steam" if game.kind == "steam" else "Non-Steam", "steam" if game.kind == "steam" else "nonsteam"))
-        drv = _drive_short(game)
-        if drv:
-            meta.addWidget(_badge(drv, "neutral"))
+        if game.is_remote:
+            meta.addWidget(_badge(f"Remote: {game.remote_device.name}", "remote"))
+        else:
+            drv = _drive_short(game)
+            if drv:
+                meta.addWidget(_badge(drv, "neutral"))
         meta.addStretch(1)
         col.addLayout(meta)
         lay.addLayout(col, 1)
 
-        jump = QPushButton("📂")
+        jump = QPushButton("☁" if game.is_remote else "📂")
         jump.setProperty("flat", True)
         jump.setFixedWidth(32)
-        jump.setToolTip("Jump straight to save folder")
+        jump.setToolTip(
+            f"Open remote backups on {game.remote_device.name}" if game.is_remote else "Jump straight to save folder"
+        )
         jump.clicked.connect(lambda _c=False, g=game: self._jump_to_game_saves(g))
         lay.addWidget(jump)
         return w
@@ -785,6 +830,9 @@ class MainWindow(QMainWindow):
             self._jump_to_game_saves(self._filtered_games[row])
 
     def _jump_to_game_saves(self, game: Game):
+        if game.is_remote:
+            self._open_remote_backups_dialog(game)
+            return
         cached = self._reports.get(game.uid)
         if cached:
             self._open_best(game, cached)
@@ -848,7 +896,14 @@ class MainWindow(QMainWindow):
         self._render_detail(game, None)
 
         def worker():
-            rep = self.resolver.resolve(game)
+            if game.is_remote:
+                try:
+                    data = RemoteAgentClient(game.remote_device).get_saves(game.kind, game.appid)
+                    rep = report_from_remote_dict(data)
+                except Exception:
+                    rep = SaveReport(locations=[])
+            else:
+                rep = self.resolver.resolve(game)
             self._detail_resolved.emit(gen, game, rep)
 
         self._pool.submit(worker)
@@ -873,57 +928,82 @@ class MainWindow(QMainWindow):
         act = QHBoxLayout()
         act.setSpacing(8)
         best = report.best if report else None
-        if best:
-            jump_btn = QPushButton("Open Save Folder")
-            jump_btn.setProperty("primary", True)
-            jump_btn.setToolTip(pretty_path(best.path))
-            jump_btn.clicked.connect(lambda _c=False, l=best: self.open_folder(l.path, l.highlight))
-            act.addWidget(jump_btn)
-        elif report is None:
-            busy = QPushButton("Locating saves…")
-            busy.setEnabled(False)
-            act.addWidget(busy)
+        if game.is_remote:
+            rbk_btn = QPushButton("Remote Backups & Restore")
+            rbk_btn.setProperty("primary", True)
+            rbk_btn.clicked.connect(lambda _c=False, g=game: self._open_remote_backups_dialog(g))
+            act.addWidget(rbk_btn)
 
-        if game.install_dir and os.path.isdir(game.install_dir):
-            inst = QPushButton("Game Folder")
-            inst.clicked.connect(lambda _c=False, p=game.install_dir: self.open_folder(p))
-            act.addWidget(inst)
+            pull_btn = QPushButton("Pull to This PC")
+            pull_btn.clicked.connect(lambda _c=False, g=game: self._sync_from_remote_game(g, direction=1))
+            act.addWidget(pull_btn)
 
-        if report is not None:
-            bks = self.backups.list_backups(game)
-            bk_btn = QPushButton(f"Backup & Restore ({len(bks)})" if bks else "Backup & Restore")
-            bk_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_backup_dialog(g, r))
-            act.addWidget(bk_btn)
+            push_btn = QPushButton("Push from This PC")
+            push_btn.clicked.connect(lambda _c=False, g=game: self._sync_from_remote_game(g, direction=0))
+            act.addWidget(push_btn)
 
-            if game.kind == "shortcut" and report.found:
-                tr_btn = QPushButton("Transfer to Steam…")
-                tr_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_transfer_dialog(g, r))
-                act.addWidget(tr_btn)
+            cp_id = QPushButton(f"Copy ID ({game.appid})")
+            cp_id.clicked.connect(lambda _c=False, v=str(game.appid): self.copy_text(v, f"Copied App ID {v}"))
+            act.addWidget(cp_id)
 
-            sync_btn = QPushButton("Device Sync")
-            sync_btn.setToolTip("Push or pull saves directly with a Steam Deck or remote PC")
-            sync_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_device_sync_dialog(g, r))
-            act.addWidget(sync_btn)
+            rescan = QPushButton("↻")
+            rescan.setToolTip("Re-scan remote save locations")
+            rescan.clicked.connect(lambda _c=False, g=game: self.invalidate_game(g))
+            act.addWidget(rescan)
+            act.addStretch(1)
+            self._detail_lay.addLayout(act)
+        else:
+            if best:
+                jump_btn = QPushButton("Open Save Folder")
+                jump_btn.setProperty("primary", True)
+                jump_btn.setToolTip(pretty_path(best.path))
+                jump_btn.clicked.connect(lambda _c=False, l=best: self.open_folder(l.path, l.highlight))
+                act.addWidget(jump_btn)
+            elif report is None:
+                busy = QPushButton("Locating saves…")
+                busy.setEnabled(False)
+                act.addWidget(busy)
 
-        cp_id = QPushButton(f"Copy ID ({game.appid})")
-        cp_id.clicked.connect(lambda _c=False, v=str(game.appid): self.copy_text(v, f"Copied App ID {v}"))
-        act.addWidget(cp_id)
+            if game.install_dir and os.path.isdir(game.install_dir):
+                inst = QPushButton("Game Folder")
+                inst.clicked.connect(lambda _c=False, p=game.install_dir: self.open_folder(p))
+                act.addWidget(inst)
 
-        launch = QPushButton("Launch")
-        launch.clicked.connect(lambda _c=False, u=game.run_uri, n=game.name: self._launch_game(u, n))
-        act.addWidget(launch)
+            if report is not None:
+                bks = self.backups.list_backups(game)
+                bk_btn = QPushButton(f"Backup & Restore ({len(bks)})" if bks else "Backup & Restore")
+                bk_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_backup_dialog(g, r))
+                act.addWidget(bk_btn)
 
-        if game.store_uri:
-            st = QPushButton("Store")
-            st.clicked.connect(lambda _c=False, u=game.store_uri: open_uri(u))
-            act.addWidget(st)
+                if game.kind == "shortcut" and report.found:
+                    tr_btn = QPushButton("Transfer to Steam…")
+                    tr_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_transfer_dialog(g, r))
+                    act.addWidget(tr_btn)
 
-        rescan = QPushButton("↻")
-        rescan.setToolTip("Re-scan save locations for this game")
-        rescan.clicked.connect(lambda _c=False, g=game: self.invalidate_game(g))
-        act.addWidget(rescan)
-        act.addStretch(1)
-        self._detail_lay.addLayout(act)
+                sync_btn = QPushButton("Device Sync")
+                sync_btn.setToolTip("Push or pull saves directly with a Steam Deck or remote PC")
+                sync_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_device_sync_dialog(g, r))
+                act.addWidget(sync_btn)
+
+            cp_id = QPushButton(f"Copy ID ({game.appid})")
+            cp_id.clicked.connect(lambda _c=False, v=str(game.appid): self.copy_text(v, f"Copied App ID {v}"))
+            act.addWidget(cp_id)
+
+            launch = QPushButton("Launch")
+            launch.clicked.connect(lambda _c=False, u=game.run_uri, n=game.name: self._launch_game(u, n))
+            act.addWidget(launch)
+
+            if game.store_uri:
+                st = QPushButton("Store")
+                st.clicked.connect(lambda _c=False, u=game.store_uri: open_uri(u))
+                act.addWidget(st)
+
+            rescan = QPushButton("↻")
+            rescan.setToolTip("Re-scan save locations for this game")
+            rescan.clicked.connect(lambda _c=False, g=game: self.invalidate_game(g))
+            act.addWidget(rescan)
+            act.addStretch(1)
+            self._detail_lay.addLayout(act)
 
         # 3. Save Locations
         if report is None:
@@ -931,15 +1011,16 @@ class MainWindow(QMainWindow):
             lbl.setProperty("dim", True)
             self._detail_lay.addWidget(lbl)
         else:
-            callout = self._build_transfer_callout(game, report)
-            if callout is not None:
-                self._detail_lay.addWidget(callout)
+            if not game.is_remote:
+                callout = self._build_transfer_callout(game, report)
+                if callout is not None:
+                    self._detail_lay.addWidget(callout)
 
             if report.found:
-                self._detail_lay.addWidget(self._build_primary_save_card(report.found[0]))
+                self._detail_lay.addWidget(self._build_primary_save_card(report.found[0], is_remote=game.is_remote))
                 if len(report.found) > 1:
                     self._detail_lay.addWidget(
-                        self._build_locations_card("Other Detected Save & Config Locations", report.found[1:])
+                        self._build_locations_card("Other Detected Save & Config Locations", report.found[1:], is_remote=game.is_remote)
                     )
             else:
                 self._detail_lay.addWidget(self._build_no_saves_card(game, report))
@@ -1009,7 +1090,7 @@ class MainWindow(QMainWindow):
 
         return None
 
-    def _build_primary_save_card(self, loc: SaveLocation) -> QWidget:
+    def _build_primary_save_card(self, loc: SaveLocation, is_remote: bool = False) -> QWidget:
         card = QFrame()
         card.setProperty("card", True)
         lay = QVBoxLayout(card)
@@ -1017,16 +1098,18 @@ class MainWindow(QMainWindow):
         lay.setSpacing(8)
 
         top = QHBoxLayout()
-        ey = QLabel("PRIMARY SAVE LOCATION")
+        ey = QLabel("PRIMARY REMOTE SAVE LOCATION" if is_remote else "PRIMARY SAVE LOCATION")
         ey.setProperty("eyebrow", True)
         top.addWidget(ey)
         top.addStretch(1)
+        if is_remote:
+            top.addWidget(_badge("Remote", "remote"))
         top.addWidget(_badge(SOURCE_LABELS.get(loc.source, loc.source), "success"))
         if loc.is_config_only:
             top.addWidget(_badge("Config", "warning"))
         lay.addLayout(top)
 
-        path_lbl = QLabel(pretty_path(loc.path))
+        path_lbl = QLabel(loc.path if is_remote else pretty_path(loc.path))
         path_lbl.setProperty("mono", True)
         path_lbl.setWordWrap(True)
         path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1047,18 +1130,19 @@ class MainWindow(QMainWindow):
             lay.addWidget(m)
 
         btns = QHBoxLayout()
-        op = QPushButton("Open in File Explorer" if IS_WINDOWS else "Open in File Manager")
-        op.setProperty("primary", True)
-        op.clicked.connect(lambda _c=False, l=loc: self.open_folder(l.path, l.highlight))
+        if not is_remote:
+            op = QPushButton("Open in File Explorer" if IS_WINDOWS else "Open in File Manager")
+            op.setProperty("primary", True)
+            op.clicked.connect(lambda _c=False, l=loc: self.open_folder(l.path, l.highlight))
+            btns.addWidget(op)
         cp = QPushButton("Copy Path")
         cp.clicked.connect(lambda _c=False, p=loc.path: self.copy_text(p, "Copied save folder path"))
-        btns.addWidget(op)
         btns.addWidget(cp)
         btns.addStretch(1)
         lay.addLayout(btns)
         return card
 
-    def _build_locations_card(self, title: str, locs: list[SaveLocation]) -> QWidget:
+    def _build_locations_card(self, title: str, locs: list[SaveLocation], is_remote: bool = False) -> QWidget:
         card = QFrame()
         card.setProperty("card", True)
         lay = QVBoxLayout(card)
@@ -1072,7 +1156,7 @@ class MainWindow(QMainWindow):
         for loc in locs:
             row = QHBoxLayout()
             col = QVBoxLayout()
-            p = QLabel(pretty_path(loc.path))
+            p = QLabel(loc.path if is_remote else pretty_path(loc.path))
             p.setProperty("mono", True)
             p.setWordWrap(True)
             col.addWidget(p)
@@ -1101,10 +1185,11 @@ class MainWindow(QMainWindow):
 
             cp = QPushButton("Copy")
             cp.clicked.connect(lambda _c=False, path=loc.path: self.copy_text(path, "Copied path"))
-            op = QPushButton("Open")
-            op.clicked.connect(lambda _c=False, l=loc: self.open_folder(l.path, l.highlight))
             row.addWidget(cp)
-            row.addWidget(op)
+            if not is_remote:
+                op = QPushButton("Open")
+                op.clicked.connect(lambda _c=False, l=loc: self.open_folder(l.path, l.highlight))
+                row.addWidget(op)
             lay.addLayout(row)
         return card
 
@@ -1255,9 +1340,54 @@ class MainWindow(QMainWindow):
 
     def _open_devices_dialog(self):
         RemoteDevicesDialog(self).exec()
+        self._refresh_remote_games()
 
-    def _open_device_sync_dialog(self, game: Game, report: SaveReport):
-        DeviceSyncDialog(self, game, report).exec()
+    def _open_device_sync_dialog(
+        self,
+        game: Game,
+        report: SaveReport,
+        initial_device: RemoteDevice | None = None,
+        initial_direction: int = 0,
+    ):
+        DeviceSyncDialog(
+            self,
+            game,
+            report,
+            initial_device=initial_device,
+            initial_direction=initial_direction,
+        ).exec()
+
+    def _open_remote_backups_dialog(self, remote_game: Game):
+        RemoteBackupsDialog(self, remote_game).exec()
+
+    def _sync_from_remote_game(self, remote_game: Game, direction: int = 1):
+        local_candidates = [g for g in self._all_games if not g.is_tool]
+        local_match = next(
+            (g for g in local_candidates if g.kind == remote_game.kind and g.appid == remote_game.appid),
+            None,
+        )
+        if local_match is None:
+            local_match = next(
+                (g for g in local_candidates if g.name.lower() == remote_game.name.lower()),
+                None,
+            )
+        if local_match is None:
+            QMessageBox.information(
+                self,
+                "Game Not Installed Locally",
+                f"Could not find a local copy of '{remote_game.name}' on this computer to sync with.",
+            )
+            return
+        rep = self._reports.get(local_match.uid)
+        if rep is None:
+            rep = self.resolver.resolve(local_match)
+            self._reports[local_match.uid] = rep
+        self._open_device_sync_dialog(
+            local_match,
+            rep,
+            initial_device=remote_game.remote_device,
+            initial_direction=direction,
+        )
 
     def get_saved_devices(self) -> list[RemoteDevice]:
         return [RemoteDevice.from_dict(d) for d in self.config.remote_devices if d.get("host")]

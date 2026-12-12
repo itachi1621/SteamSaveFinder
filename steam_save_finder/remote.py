@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from .agent import DEFAULT_AGENT_PORT, DISCOVERY_PORT, DISCOVERY_PROBE
 from .backup import BackupManager, OperationResult, SaveOperationError, _apply_staged_directory, _validate_zip_member
 from .manifest import normalize, normalize_loose
-from .saves import SaveLocation
-from .steam import Game
+from .saves import SaveLocation, SaveReport
+from .steam import Game, Library
 
 
 class RemoteError(Exception):
@@ -351,3 +351,51 @@ def match_remote_games(local_game: Game, remote_games: list[dict], detected_stea
                 ranked.append((ratio, rg, f"Similar title ({int(ratio * 100)}%)"))
     ranked.sort(key=lambda x: (-x[0], str(x[1].get("name") or "").lower()))
     return [(rg, reason) for _score, rg, reason in ranked]
+
+
+def game_from_remote_dict(d: dict, device: RemoteDevice) -> Game:
+    """Convert an agent /api/games entry into a Game tagged with remote_device."""
+    mount = str(d.get("mount") or "")
+    lib = Library(path=str(d.get("install_dir") or ""), source="remote", online=True, mount=mount) if mount else None
+    return Game(
+        kind=str(d.get("kind") or "steam"),
+        appid=int(d.get("appid") or 0),
+        name=str(d.get("name") or f"App {d.get('appid', 0)}"),
+        runtime=str(d.get("runtime") or "native"),
+        compat_tool=str(d.get("compat_tool") or ""),
+        install_dir=str(d.get("install_dir") or ""),
+        installdir_name=str(d.get("installdir_name") or ""),
+        library=lib,
+        size_on_disk=int(d.get("size_on_disk") or 0),
+        last_played=int(d.get("last_played") or 0),
+        is_tool=bool(d.get("is_tool", False)),
+        remote_device=device,
+    )
+
+
+def report_from_remote_dict(data: dict) -> SaveReport:
+    """Convert an agent /api/games/<kind>/<appid>/saves response into a SaveReport."""
+    locs: list[SaveLocation] = []
+    for item in data.get("locations") or []:
+        locs.append(
+            SaveLocation(
+                path=str(item.get("path") or ""),
+                source=str(item.get("source") or "manifest"),
+                tags=set(item.get("tags") or []),
+                matched=bool(item.get("matched", False)),
+                note=str(item.get("note") or ""),
+                pattern=str(item.get("pattern") or ""),
+                highlight=str(item.get("highlight") or ""),
+                modified=float(item.get("modified") or 0.0),
+                size=int(item.get("size") or 0),
+                files=int(item.get("files") or 0),
+            )
+        )
+    rep = SaveReport(
+        locations=locs,
+        manifest_name=str(data.get("manifest_name") or ""),
+        detected_steam_id=int(data.get("detected_steam_id") or 0),
+        detected_from=str(data.get("detected_from") or ""),
+    )
+    rep.remote_running = bool(data.get("running", False))
+    return rep
