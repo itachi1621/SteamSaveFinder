@@ -15,12 +15,22 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
 from . import APP_ID, APP_NAME, AUTHOR, VERSION
+from .agent import AgentServer
 from .backup import BackupManager, SaveTransferManager
 from .config import Config
 from .desktop import format_bytes, format_timestamp, open_in_file_manager, open_uri, pretty_path
-from .dialogs import BackupRestoreDialog, GoogleDriveDialog, TransferDialog, UpdateDialog, show_error_dialog
+from .dialogs import (
+    BackupRestoreDialog,
+    DeviceSyncDialog,
+    GoogleDriveDialog,
+    RemoteDevicesDialog,
+    TransferDialog,
+    UpdateDialog,
+    show_error_dialog,
+)
 from .gdrive import GoogleDriveClient
 from .manifest import Manifest
+from .remote import RemoteDevice
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport, SaveResolver
 from .steam import Game, Library, SteamScanner
 from .updater import UpdateInfo, apply_git_update, check_for_updates
@@ -286,6 +296,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.backups = BackupManager(self.config.effective_backup_dir)
         self.transfers = SaveTransferManager(self.scanner, self.resolver, self.backups)
         self.gdrive = GoogleDriveClient(self.config.gdrive_client_id, self.config.gdrive_client_secret)
+        self.local_agent: AgentServer | None = None
         self.images = ImageCache()
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssf-work")
 
@@ -338,6 +349,10 @@ class MainWindow(Adw.ApplicationWindow):
         act_updates.connect("activate", lambda *_: self._open_update_dialog())
         self.add_action(act_updates)
 
+        act_devices = Gio.SimpleAction.new("devices", None)
+        act_devices.connect("activate", lambda *_: self._open_devices_dialog())
+        self.add_action(act_devices)
+
         act_search = Gio.SimpleAction.new("focus-search", None)
         act_search.connect("activate", lambda *_: self._search.grab_focus())
         self.add_action(act_search)
@@ -367,10 +382,15 @@ class MainWindow(Adw.ApplicationWindow):
         drives_btn.set_action_name("win.drives")
         sb_header.pack_end(drives_btn)
 
+        devices_btn = Gtk.Button(icon_name="network-workgroup-symbolic", tooltip_text="Remote Devices & Steam Deck Sync")
+        devices_btn.set_action_name("win.devices")
+        sb_header.pack_end(devices_btn)
+
         menu = Gio.Menu()
         menu.append("Show Steam Tools & Runtimes", "win.show-tools")
         menu.append("Update Save Database", "win.update-db")
         menu.append("Drives & Libraries…", "win.drives")
+        menu.append("Remote Devices & Steam Deck…", "win.devices")
         menu.append("Google Drive Sync…", "win.gdrive")
         menu.append("Open Backups Folder", "win.open-backups")
         sec2 = Gio.Menu()
@@ -1152,6 +1172,12 @@ class MainWindow(Adw.ApplicationWindow):
                 tr_btn.connect("clicked", lambda _b, g=game, r=report: self._open_transfer_dialog(g, r))
                 actions.append(tr_btn)
 
+            sync_btn = self._icon_label_button("network-workgroup-symbolic", "Device Sync")
+            sync_btn.add_css_class("pill")
+            sync_btn.set_tooltip_text("Push or pull saves directly with a Steam Deck or remote PC")
+            sync_btn.connect("clicked", lambda _b, g=game, r=report: self._open_device_sync_dialog(g, r))
+            actions.append(sync_btn)
+
         copy_id_btn = self._icon_label_button("edit-copy-symbolic", f"Copy ID ({game.appid})")
         copy_id_btn.add_css_class("pill")
         copy_id_btn.connect("clicked", lambda _b, i=str(game.appid): self.copy_text(i, f"Copied App ID {i}"))
@@ -1610,6 +1636,62 @@ class MainWindow(Adw.ApplicationWindow):
         dlg = UpdateDialog(self, initial_info=info)
         dlg.present(self)
 
+    def _open_devices_dialog(self):
+        dlg = RemoteDevicesDialog(self)
+        dlg.present(self)
+
+    def _open_device_sync_dialog(self, game: Game, report: SaveReport):
+        dlg = DeviceSyncDialog(self, game, report)
+        dlg.present(self)
+
+    def get_saved_devices(self) -> list[RemoteDevice]:
+        return [RemoteDevice.from_dict(d) for d in self.config.remote_devices if d.get("host")]
+
+    def save_remote_device(self, dev: RemoteDevice):
+        key = dev.device_id or f"{dev.host}:{dev.port}"
+        updated = []
+        replaced = False
+        for raw in self.config.remote_devices:
+            existing = RemoteDevice.from_dict(raw)
+            ekey = existing.device_id or f"{existing.host}:{existing.port}"
+            if ekey == key:
+                updated.append(dev.to_dict())
+                replaced = True
+            else:
+                updated.append(raw)
+        if not replaced:
+            updated.append(dev.to_dict())
+        self.config.remote_devices = updated
+        self.config.save()
+
+    def remove_remote_device(self, dev: RemoteDevice):
+        key = dev.device_id or f"{dev.host}:{dev.port}"
+        self.config.remote_devices = [
+            raw for raw in self.config.remote_devices
+            if (raw.get("device_id") or f"{raw.get('host')}:{raw.get('port')}") != key
+        ]
+        self.config.save()
+
+    def start_local_agent(self):
+        if self.local_agent and self.local_agent.is_running:
+            return
+        self.local_agent = AgentServer(
+            port=self.config.agent_port,
+            require_pin=self.config.agent_require_pin,
+            pin=self.config.agent_pin,
+            device_name=self.config.agent_name,
+            config=self.config,
+            scanner=self.scanner,
+            manifest=self.manifest,
+            backups=self.backups,
+        )
+        self.local_agent.start()
+
+    def stop_local_agent(self):
+        if self.local_agent:
+            self.local_agent.stop()
+            self.local_agent = None
+
     def _open_drives_dialog(self):
         dlg = LibrariesDialog(self)
         dlg.present(self)
@@ -1637,6 +1719,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.config.window_width = w
             self.config.window_height = h
             self.config.save()
+        if self.local_agent:
+            self.local_agent.stop()
         self.images.shutdown()
         self._pool.shutdown(wait=False, cancel_futures=True)
         return False

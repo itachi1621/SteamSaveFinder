@@ -20,8 +20,10 @@ from .backup import (
     TransferCandidate,
     TransferTargetPath,
 )
+from .agent import DEFAULT_AGENT_PORT, _local_ip_hint
 from .desktop import format_bytes, format_timestamp, open_uri, pretty_path
 from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
+from .remote import RemoteAgentClient, RemoteDevice, RemoteError, discover_lan_agents, match_remote_games
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport
 from .steam import Game
 from .updater import UpdateError, UpdateInfo, apply_git_update, check_for_updates, restart_app
@@ -1288,4 +1290,593 @@ class UpdateDialog(Adw.PreferencesDialog):
 
         dlg.connect("response", on_resp)
         dlg.present(self)
+        return False
+
+
+# ------------------------------------------------------------- Remote Devices
+
+
+class RemoteDevicesDialog(Adw.PreferencesDialog):
+    """Discover LAN agents (Steam Deck / PCs), pair with optional PIN, or host the agent locally."""
+
+    def __init__(self, window, on_changed=None):
+        super().__init__()
+        self._win = window
+        self._on_changed = on_changed
+        self._discovered: list[RemoteDevice] = []
+        self._dev_rows: list[Gtk.Widget] = []
+
+        self.set_title("Remote Devices & Steam Deck Sync")
+        self.set_content_width(640)
+        self.set_content_height(600)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        # ---- Group 1: Discovered & Saved Devices ----
+        self._dev_group = Adw.PreferencesGroup(
+            title=_escape("Discovered & Saved Devices"),
+            description="Agents running on your Steam Deck or other PCs on this LAN appear automatically.",
+        )
+        hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._scan_spin = Gtk.Spinner()
+        self._scan_spin.set_valign(Gtk.Align.CENTER)
+        self._scan_spin.set_visible(False)
+        hdr_box.append(self._scan_spin)
+
+        self._scan_btn = Gtk.Button(label="Scan LAN")
+        self._scan_btn.set_valign(Gtk.Align.CENTER)
+        self._scan_btn.connect("clicked", lambda *_: self._scan_lan())
+        hdr_box.append(self._scan_btn)
+        self._dev_group.set_header_suffix(hdr_box)
+        page.add(self._dev_group)
+
+        # ---- Group 2: Manual Add (Tailscale / VPN / IP) ----
+        man_group = Adw.PreferencesGroup(
+            title="Add Device Manually",
+            description="Connect by hostname or IP (handy for Tailscale, WireGuard, or cross-subnet setups).",
+        )
+        self._host_entry = Adw.EntryRow(title="Hostname or IP (e.g. steamdeck or 192.168.1.50)")
+        self._port_entry = Adw.EntryRow(title="Port")
+        self._port_entry.set_text(str(DEFAULT_AGENT_PORT))
+        man_group.add(self._host_entry)
+        man_group.add(self._port_entry)
+
+        add_row = Adw.ActionRow(title="Connect to Host")
+        add_btn = Gtk.Button(label="Add & Connect")
+        add_btn.add_css_class("suggested-action")
+        add_btn.set_valign(Gtk.Align.CENTER)
+        add_btn.connect("clicked", lambda *_: self._on_manual_add())
+        add_row.add_suffix(add_btn)
+        man_group.add(add_row)
+        page.add(man_group)
+
+        # ---- Group 3: Host Agent on This Device ----
+        host_group = Adw.PreferencesGroup(
+            title="Host Agent on This Device",
+            description="Let your Steam Deck or another PC discover and sync saves with this computer.",
+        )
+        self._agent_sw = Adw.SwitchRow(
+            title="Run Background Agent",
+            subtitle="",
+        )
+        self._agent_sw.set_active(bool(self._win.local_agent and self._win.local_agent.is_running))
+        self._agent_sw.connect("notify::active", self._on_agent_toggled)
+        host_group.add(self._agent_sw)
+
+        self._pin_sw = Adw.SwitchRow(
+            title="Require Pairing PIN (Optional)",
+            subtitle="Off = open LAN access for quick home sync; On = require a 6-digit PIN once per device",
+        )
+        self._pin_sw.set_active(self._win.config.agent_require_pin)
+        self._pin_sw.connect("notify::active", self._on_pin_toggled)
+        host_group.add(self._pin_sw)
+        page.add(host_group)
+
+        self._refresh_agent_subtitle()
+        self._render_devices()
+        self._scan_lan()
+
+    def _refresh_agent_subtitle(self):
+        ag = self._win.local_agent
+        if ag and ag.is_running:
+            ip = _local_ip_hint()
+            pin_txt = f"PIN: {ag.pin}" if ag.require_pin else "Open LAN (no PIN)"
+            self._agent_sw.set_subtitle(_escape(f"Listening on {ip}:{ag.bound_port} · {pin_txt}"))
+        else:
+            self._agent_sw.set_subtitle("Stopped (enable to advertise this machine on your LAN)")
+
+    def _on_agent_toggled(self, sw: Adw.SwitchRow, _pspec):
+        if sw.get_active():
+            try:
+                self._win.start_local_agent()
+            except Exception as exc:
+                sw.set_active(False)
+                show_error_dialog(self, "Could Not Start Agent", str(exc))
+                return
+        else:
+            self._win.stop_local_agent()
+        self._refresh_agent_subtitle()
+
+    def _on_pin_toggled(self, sw: Adw.SwitchRow, _pspec):
+        self._win.config.agent_require_pin = sw.get_active()
+        self._win.config.save()
+        if self._win.local_agent and self._win.local_agent.is_running:
+            self._win.stop_local_agent()
+            self._win.start_local_agent()
+            self._refresh_agent_subtitle()
+
+    def _scan_lan(self):
+        self._scan_btn.set_sensitive(False)
+        self._scan_spin.set_visible(True)
+        self._scan_spin.start()
+        ignore_id = self._win.local_agent.device_id if self._win.local_agent else ""
+
+        def worker():
+            devs = discover_lan_agents(timeout=1.5, ignore_device_id=ignore_id)
+            GLib.idle_add(self._on_scan_done, devs)
+
+        self._win._pool.submit(worker)
+
+    def _on_scan_done(self, devs: list[RemoteDevice]):
+        self._discovered = devs
+        self._scan_btn.set_sensitive(True)
+        self._scan_spin.stop()
+        self._scan_spin.set_visible(False)
+        self._render_devices()
+        return False
+
+    def _render_devices(self):
+        for r in self._dev_rows:
+            self._dev_group.remove(r)
+        self._dev_rows.clear()
+
+        saved_list = self._win.get_saved_devices()
+        saved_by_key = {(d.device_id or f"{d.host}:{d.port}"): d for d in saved_list}
+
+        combined: list[tuple[RemoteDevice, bool, bool]] = []  # (device, is_saved, is_online)
+        seen = set()
+        for d in self._discovered:
+            key = d.device_id or f"{d.host}:{d.port}"
+            seen.add(key)
+            if key in saved_by_key:
+                sd = saved_by_key[key]
+                sd.host, sd.port, sd.name, sd.pin_required = d.host, d.port, d.name, d.pin_required
+                combined.append((sd, True, True))
+            else:
+                combined.append((d, False, True))
+        for key, sd in saved_by_key.items():
+            if key not in seen:
+                combined.append((sd, True, False))
+
+        if not combined:
+            row = Adw.ActionRow(
+                title="No Remote Agents Found Yet",
+                subtitle="Run ./install-deck-agent.sh on your Steam Deck or start the agent on another PC, then click Scan LAN.",
+            )
+            self._dev_group.add(row)
+            self._dev_rows.append(row)
+            return
+
+        for dev, is_saved, is_online in combined:
+            parts = [f"{dev.host}:{dev.port}"]
+            if dev.platform:
+                parts.append(dev.platform)
+            if is_saved:
+                parts.append("Online" if is_online else "Saved")
+            else:
+                parts.append("Found on LAN")
+            parts.append("PIN required" if dev.pin_required else "No PIN")
+
+            row = Adw.ActionRow(
+                title=_escape(dev.name),
+                subtitle=_escape(" · ".join(parts)),
+            )
+            row.add_prefix(Gtk.Image.new_from_icon_name("network-workgroup-symbolic"))
+
+            if not is_saved or (dev.pin_required and not dev.token):
+                btn = Gtk.Button(label="Pair" if dev.pin_required else "Connect")
+                btn.add_css_class("suggested-action")
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.connect("clicked", lambda _b, d=dev: self._connect_device(d))
+                row.add_suffix(btn)
+            else:
+                badge = Gtk.Label(label="Ready")
+                badge.add_css_class("badge")
+                badge.add_css_class("success")
+                badge.set_valign(Gtk.Align.CENTER)
+                row.add_suffix(badge)
+
+            if is_saved:
+                rm = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Forget device")
+                rm.add_css_class("flat")
+                rm.set_valign(Gtk.Align.CENTER)
+                rm.connect("clicked", lambda _b, d=dev: self._remove_device(d))
+                row.add_suffix(rm)
+
+            self._dev_group.add(row)
+            self._dev_rows.append(row)
+
+    def _on_manual_add(self):
+        host = self._host_entry.get_text().strip()
+        if not host:
+            show_error_dialog(self, "Hostname Required", "Enter an IP address or hostname (for example steamdeck).")
+            return
+        try:
+            port = int(self._port_entry.get_text().strip() or DEFAULT_AGENT_PORT)
+        except ValueError:
+            show_error_dialog(self, "Invalid Port", "Port must be a number (default 8765).")
+            return
+        dev = RemoteDevice(device_id="", name=host, host=host, port=port, manual=True)
+        self._connect_device(dev, probe_first=True)
+
+    def _connect_device(self, dev: RemoteDevice, probe_first: bool = False):
+        def probe_worker():
+            try:
+                client = RemoteAgentClient(dev)
+                if probe_first:
+                    client.get_info()
+                GLib.idle_add(self._after_probe, dev, None)
+            except Exception as exc:
+                GLib.idle_add(self._after_probe, dev, exc)
+
+        self._win._pool.submit(probe_worker)
+
+    def _after_probe(self, dev: RemoteDevice, err: Exception | None):
+        if err:
+            show_error_dialog(self, "Could Not Connect", str(err))
+            return False
+        if dev.pin_required:
+            dlg = Adw.AlertDialog(
+                heading=f"Enter Pairing PIN for {dev.name}",
+                body="Enter the 6-digit PIN shown by the agent on that device.",
+            )
+            entry = Gtk.Entry(placeholder_text="123456")
+            dlg.set_extra_child(entry)
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("pair", "Pair")
+            dlg.set_response_appearance("pair", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("pair")
+            dlg.connect(
+                "response",
+                lambda _d, r: self._do_pair(dev, entry.get_text().strip()) if r == "pair" else None,
+            )
+            dlg.present(self)
+        else:
+            self._do_pair(dev, "")
+        return False
+
+    def _do_pair(self, dev: RemoteDevice, pin: str):
+        def worker():
+            try:
+                client = RemoteAgentClient(dev)
+                client.pair(pin)
+                GLib.idle_add(self._on_paired, dev, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_paired, dev, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_paired(self, dev: RemoteDevice, err: Exception | None):
+        if err:
+            show_error_dialog(self, "Pairing Failed", str(err))
+            return False
+        self._win.save_remote_device(dev)
+        self._host_entry.set_text("")
+        self._render_devices()
+        self._win.toast(f"Connected to {dev.name}")
+        if self._on_changed:
+            self._on_changed()
+        return False
+
+    def _remove_device(self, dev: RemoteDevice):
+        self._win.remove_remote_device(dev)
+        self._render_devices()
+        self._win.toast(f"Removed {dev.name}")
+        if self._on_changed:
+            self._on_changed()
+
+
+# ------------------------------------------------------- Direct Device Sync
+
+
+class DeviceSyncDialog(Adw.PreferencesDialog):
+    """Push or pull saves directly between this machine and a paired Steam Deck / remote PC."""
+
+    def __init__(self, window, local_game: Game, local_report: SaveReport):
+        super().__init__()
+        self._win = window
+        self._game = local_game
+        self._report = local_report
+        self._busy = False
+        self._devices: list[RemoteDevice] = []
+        self._remote_games: list[tuple[dict, str]] = []
+        self._remote_locs: list[dict] = []
+
+        self.set_title(f"Sync with Device - {local_game.name}")
+        self.set_content_width(680)
+        self.set_content_height(640)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        # ---- Step 1: Device ----
+        dev_group = Adw.PreferencesGroup(title="1. Remote Device")
+        manage_btn = Gtk.Button(label="Manage Devices...")
+        manage_btn.set_valign(Gtk.Align.CENTER)
+        manage_btn.connect("clicked", lambda *_: self._open_devices())
+        dev_group.set_header_suffix(manage_btn)
+
+        self._dev_combo = Adw.ComboRow(title="Device")
+        self._dev_combo.connect("notify::selected", lambda *_: self._load_remote_games())
+        dev_group.add(self._dev_combo)
+        page.add(dev_group)
+
+        # ---- Step 2: Direction & Remote Game ----
+        g_group = Adw.PreferencesGroup(title=_escape("2. Game & Direction"))
+        self._dir_combo = Adw.ComboRow(title="Sync Direction")
+        self._dir_combo.set_model(Gtk.StringList.new([
+            "Push: This Device -> Remote Device",
+            "Pull: Remote Device -> This Device",
+        ]))
+        self._dir_combo.connect("notify::selected", lambda *_: self._update_action_label())
+        g_group.add(self._dir_combo)
+
+        self._rgame_combo = Adw.ComboRow(title="Remote Game")
+        self._rgame_combo.connect("notify::selected", lambda *_: self._load_remote_saves())
+        g_group.add(self._rgame_combo)
+        page.add(g_group)
+
+        # ---- Step 3: Folders ----
+        f_group = Adw.PreferencesGroup(title="3. Save Folders")
+        self._local_locs = [l for l in local_report.found if l.folder_exists] + [
+            l for l in local_report.missing if not l.is_config_only
+        ]
+        self._local_combo = Adw.ComboRow(title="Local Save Folder")
+        local_labels = [
+            f"{pretty_path(l.path)} ({'exists' if l.folder_exists else 'will create'})"
+            for l in self._local_locs
+        ] or ["No local save folder detected"]
+        self._local_combo.set_model(Gtk.StringList.new(local_labels))
+        f_group.add(self._local_combo)
+
+        self._remote_combo = Adw.ComboRow(title="Remote Save Folder")
+        self._remote_combo.set_model(Gtk.StringList.new(["Loading..."]))
+        f_group.add(self._remote_combo)
+        page.add(f_group)
+
+        # ---- Step 4: Safety & Run ----
+        opt_group = Adw.PreferencesGroup(title=_escape("4. Safety & Sync"))
+        self._safety_sw = Adw.SwitchRow(
+            title="Auto-backup target saves before syncing",
+            subtitle="Takes a safety snapshot on the receiving device before overwriting files",
+        )
+        self._safety_sw.set_active(True)
+        opt_group.add(self._safety_sw)
+
+        self._clean_sw = Adw.SwitchRow(
+            title="Clean replace destination folder",
+            subtitle=_escape("Off = merge & overwrite matching files; On = clear existing target files first"),
+        )
+        self._clean_sw.set_active(False)
+        opt_group.add(self._clean_sw)
+
+        run_row = Adw.ActionRow(title="Transfer Saves Over LAN")
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_valign(Gtk.Align.CENTER)
+        self._spinner.set_visible(False)
+        run_row.add_suffix(self._spinner)
+
+        self._rbk_btn = Gtk.Button(label="Backup Remote")
+        self._rbk_btn.set_valign(Gtk.Align.CENTER)
+        self._rbk_btn.connect("clicked", lambda *_: self._backup_remote())
+        run_row.add_suffix(self._rbk_btn)
+
+        self._sync_btn = Gtk.Button(label="Push Saves")
+        self._sync_btn.add_css_class("suggested-action")
+        self._sync_btn.set_valign(Gtk.Align.CENTER)
+        self._sync_btn.connect("clicked", lambda *_: self._run_sync())
+        run_row.add_suffix(self._sync_btn)
+        opt_group.add(run_row)
+        page.add(opt_group)
+
+        self._reload_devices()
+
+    def _open_devices(self):
+        dlg = RemoteDevicesDialog(self._win, on_changed=self._reload_devices)
+        dlg.present(self)
+
+    def _reload_devices(self):
+        self._devices = self._win.get_saved_devices()
+        labels = [f"{d.name} ({d.host}:{d.port})" for d in self._devices] or ["No devices paired - click Manage Devices"]
+        self._dev_combo.set_model(Gtk.StringList.new(labels))
+        self._dev_combo.set_selected(0)
+        self._load_remote_games()
+
+    def _current_device(self) -> RemoteDevice | None:
+        i = self._dev_combo.get_selected()
+        return self._devices[i] if 0 <= i < len(self._devices) else None
+
+    def _load_remote_games(self):
+        dev = self._current_device()
+        self._remote_games = []
+        self._remote_locs = []
+        if not dev:
+            self._rgame_combo.set_model(Gtk.StringList.new(["Connect a device first"]))
+            self._remote_combo.set_model(Gtk.StringList.new(["No device selected"]))
+            return
+
+        self._rgame_combo.set_model(Gtk.StringList.new([f"Loading games from {dev.name}..."]))
+
+        def worker():
+            try:
+                games = RemoteAgentClient(dev).list_games()
+                GLib.idle_add(self._on_remote_games, dev, games, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_games, dev, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_games(self, dev: RemoteDevice, games: list[dict] | None, err: Exception | None):
+        if err:
+            self._rgame_combo.set_model(Gtk.StringList.new([f"Error: {err}"]))
+            return False
+        matched = match_remote_games(self._game, games or [], self._report.detected_steam_id)
+        matched_uids = {rg["uid"] for rg, _r in matched}
+        choices: list[tuple[dict, str]] = [
+            (rg, f"★ {rg['name']} (#{rg['appid']}) - {reason}") for rg, reason in matched
+        ]
+        for rg in sorted([g for g in (games or []) if g["uid"] not in matched_uids], key=lambda x: x["name"].lower()):
+            choices.append((rg, f"{rg['name']} (#{rg['appid']})"))
+        self._remote_games = choices
+        self._rgame_combo.set_model(Gtk.StringList.new([lbl for _g, lbl in choices] or ["No games found on device"]))
+        self._rgame_combo.set_selected(0)
+        self._load_remote_saves()
+        return False
+
+    def _current_remote_game(self) -> dict | None:
+        i = self._rgame_combo.get_selected()
+        return self._remote_games[i][0] if 0 <= i < len(self._remote_games) else None
+
+    def _load_remote_saves(self):
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        self._remote_locs = []
+        if not dev or not rg:
+            return
+        self._remote_combo.set_model(Gtk.StringList.new(["Scanning remote saves..."]))
+
+        def worker():
+            try:
+                data = RemoteAgentClient(dev).get_saves(rg["kind"], int(rg["appid"]))
+                GLib.idle_add(self._on_remote_saves, data, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_saves, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_saves(self, data: dict | None, err: Exception | None):
+        if err:
+            self._remote_combo.set_model(Gtk.StringList.new([f"Error: {err}"]))
+            return False
+        locs = [l for l in (data.get("locations") or []) if not l.get("is_config_only")]
+        if not locs:
+            locs = data.get("locations") or []
+        self._remote_locs = locs
+        labels = [
+            f"{l['path']} ({l.get('files', 0)} files)" if l.get("matched") else f"{l['path']} (will create)"
+            for l in locs
+        ] or ["No save folders detected on remote device"]
+        self._remote_combo.set_model(Gtk.StringList.new(labels))
+        self._remote_combo.set_selected(0)
+        return False
+
+    def _update_action_label(self):
+        is_push = self._dir_combo.get_selected() == 0
+        self._sync_btn.set_label("Push Saves" if is_push else "Pull Saves")
+
+    def _backup_remote(self):
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        if not dev or not rg or self._busy:
+            return
+        self._set_busy(True)
+
+        def worker():
+            try:
+                res = RemoteAgentClient(dev).create_backup(rg["kind"], int(rg["appid"]), note="Triggered remotely")
+                GLib.idle_add(self._on_remote_backup_done, dev, res, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_backup_done, dev, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_backup_done(self, dev: RemoteDevice, res: dict | None, err: Exception | None):
+        self._set_busy(False)
+        if err:
+            show_error_dialog(self, "Remote Backup Failed", str(err))
+            return False
+        self._win.toast(f"Backed up {res.get('total_files', 0)} file(s) on {dev.name}")
+        return False
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._sync_btn.set_sensitive(not busy)
+        self._rbk_btn.set_sensitive(not busy)
+        self._spinner.set_visible(busy)
+        if busy:
+            self._spinner.start()
+        else:
+            self._spinner.stop()
+
+    def _run_sync(self):
+        if self._busy:
+            return
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        li = self._local_combo.get_selected()
+        ri = self._remote_combo.get_selected()
+        if not dev or not rg or li >= len(self._local_locs) or ri >= len(self._remote_locs):
+            show_error_dialog(self, "Missing Selection", "Select a device, remote game, and both save folders.")
+            return
+
+        local_loc = self._local_locs[li]
+        remote_loc = self._remote_locs[ri]
+        is_push = self._dir_combo.get_selected() == 0
+        clean = self._clean_sw.get_active()
+        safety = self._safety_sw.get_active()
+
+        if is_push and not local_loc.folder_exists:
+            show_error_dialog(self, "No Local Saves", "The selected local save folder does not exist yet.")
+            return
+        if not is_push and not remote_loc.get("matched"):
+            show_error_dialog(self, "No Remote Saves", "The selected remote save folder has no files yet.")
+            return
+
+        self._set_busy(True)
+
+        def worker():
+            try:
+                client = RemoteAgentClient(dev)
+                if is_push:
+                    res = client.push_folder(
+                        local_loc.path,
+                        rg["kind"],
+                        int(rg["appid"]),
+                        remote_path=remote_loc["path"],
+                        clean_replace=clean,
+                        safety_backup=safety,
+                    )
+                    msg = f"Pushed {res.get('files_copied', 0)} file(s) ({format_bytes(res.get('bytes_copied', 0))}) to {dev.name}."
+                else:
+                    res = client.pull_to_folder(
+                        rg["kind"],
+                        int(rg["appid"]),
+                        self._game,
+                        local_loc.path,
+                        self._win.backups,
+                        remote_path=remote_loc["path"],
+                        clean_replace=clean,
+                        safety_backup=safety,
+                    )
+                    msg = f"Pulled {res.files_copied} file(s) ({format_bytes(res.bytes_copied)}) from {dev.name}."
+                GLib.idle_add(self._on_sync_done, msg, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_sync_done, "", exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_sync_done(self, msg: str, err: Exception | None):
+        self._set_busy(False)
+        if err:
+            show_error_dialog(self, "Device Sync Failed", str(err))
+            return False
+        self._win._reports.pop(self._game.uid, None)
+        if self._win._selected and self._win._selected.uid == self._game.uid:
+            self._win._select_game(self._game, force=True)
+        self._win.toast(msg)
+        done = Adw.AlertDialog(heading="Sync Complete", body=msg)
+        done.add_response("ok", "Done")
+        done.set_default_response("ok")
+        done.present(self)
         return False

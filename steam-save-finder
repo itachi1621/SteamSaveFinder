@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Launcher script for Steam Save Finder."""
+"""Launcher script for Steam Save Finder (GUI or headless --agent)."""
 
 import os
 import sys
 
-# Ensure the package directory is importable even when invoked via a symlink
 ROOT = os.path.dirname(os.path.realpath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+if "--agent" in sys.argv:
+    from steam_save_finder.agent import run_agent_cli
+
+    raise SystemExit(run_agent_cli(sys.argv[1:]))
 
 from steam_save_finder.ui import main
 

@@ -26,6 +26,11 @@ class Config:
     gdrive_auto_upload: bool = False
     auto_check_updates: bool = True
     auto_pull_updates: bool = False
+    remote_devices: list[dict] = field(default_factory=list)
+    agent_port: int = 8765
+    agent_require_pin: bool = False
+    agent_pin: str = ""
+    agent_name: str = ""
 
     @property
     def effective_backup_dir(self) -> str:
@@ -62,6 +67,11 @@ class Config:
             gdrive_auto_upload=bool(data.get("gdrive_auto_upload", False)),
             auto_check_updates=bool(data.get("auto_check_updates", True)),
             auto_pull_updates=bool(data.get("auto_pull_updates", False)),
+            remote_devices=[d for d in data.get("remote_devices", []) if isinstance(d, dict)],
+            agent_port=max(1024, min(65535, int(data.get("agent_port", 8765)))),
+            agent_require_pin=bool(data.get("agent_require_pin", False)),
+            agent_pin=str(data.get("agent_pin", "") or ""),
+            agent_name=str(data.get("agent_name", "") or ""),
         )
 
     def save(self) -> None:
@@ -79,6 +89,11 @@ class Config:
                 "gdrive_auto_upload": self.gdrive_auto_upload,
                 "auto_check_updates": self.auto_check_updates,
                 "auto_pull_updates": self.auto_pull_updates,
+                "remote_devices": self.remote_devices,
+                "agent_port": self.agent_port,
+                "agent_require_pin": self.agent_require_pin,
+                "agent_pin": self.agent_pin,
+                "agent_name": self.agent_name,
             }
             with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2)

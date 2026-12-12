@@ -29,6 +29,7 @@
 | 🗜️ **Backup & Restore** | Snapshot save folders into integrity-verified `.zip` archives with notes, and restore in **Merge** or **Clean Replace** mode with an automatic safety backup taken first. |
 | ☁️ **Optional Google Drive Sync** | Connect a Google account (`drive.file` least-privilege scope) to upload backups to `SteamSaveFinder Backups`, auto-upload new snapshots, download locally, or restore directly from Drive. |
 | 🔀 **Non-Steam to Steam Transfer** | Automatically detects matching Non-Steam and Steam game pairs (even across different drives), maps Proton prefix or emulator saves to the Steam version, and backs up existing Steam saves before copying. |
+| 📡 **Steam Deck & LAN Sync** | Run the lightweight background agent on your Steam Deck (`install-deck-agent.sh`, survives SteamOS updates) with automatic LAN discovery and optional PIN pairing to push or pull saves directly between PC and Deck. |
 | 🔄 **Built-in Auto Updater** | Checks GitHub on startup for new commits on your current branch and supports one-click **Pull Update & Restart** or automatic fast-forward `git pull`. |
 
 ---
@@ -79,6 +80,24 @@ Uninstall the launcher, icons, and CLI symlink later (your save backups are alwa
 ```bash
 ./uninstall.sh          # pass --purge to also clear app config and cache
 ```
+
+---
+
+## 📡 Steam Deck & Remote Agent (LAN Sync)
+
+You can run Steam Save Finder as a headless background service on your **Steam Deck** (or another PC) so your main app discovers it automatically on your local network and pushes/pulls saves directly without needing cloud storage.
+
+On your **Steam Deck** (Desktop Mode terminal):
+```bash
+git clone https://github.com/itachi1621/SteamSaveFinder.git
+cd SteamSaveFinder
+./install-deck-agent.sh             # open LAN mode (no PIN)
+# or require a 6-digit pairing PIN:
+./install-deck-agent.sh --pin auto
+```
+The service installs into `~/.config/systemd/user/`, survives SteamOS updates, runs across both Gaming Mode and Desktop Mode, and automatically detects Steam Deck microSD libraries (`/run/media/mmcblk*`).
+
+Then on your PC, click the **Remote Devices** button in the header bar (or **Device Sync** on any game) to connect and push/pull saves.
 
 ---
 

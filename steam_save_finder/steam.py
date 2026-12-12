@@ -309,7 +309,7 @@ class SteamScanner:
             if mp == "/" or mp.startswith(("/boot", "/proc", "/sys", "/dev", "/run/user", "/snap", "/var/lib", "/efi")):
                 continue
             bases.add(mp)
-        for pattern in ("/mnt/*", f"/media/{user}/*", f"/run/media/{user}/*", "/media/*"):
+        for pattern in ("/mnt/*", f"/media/{user}/*", f"/run/media/{user}/*", "/run/media/mmcblk*", "/media/*"):
             for p in glob.glob(pattern):
                 # only follow if it's on a local filesystem (avoid hanging on network shares)
                 mp, dev, fs = mount_info(p, self._mounts)
