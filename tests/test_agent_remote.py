@@ -34,12 +34,17 @@ class AgentRemoteTests(unittest.TestCase):
         with open(os.path.join(self.local_save, "pc_slot.sav"), "wb") as fh:
             fh.write(b"PC_SAVE_V2")
 
+        art_file = os.path.join(self.root, "header.png")
+        with open(art_file, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\nFAKEPNG")
+
         self.remote_game = Game(
             kind="steam",
             appid=123456,
             name="Test Game",
             runtime="proton",
             compatdata=self.remote_cd,
+            art={"header": art_file},
         )
         self.local_game = Game(
             kind="steam",
@@ -84,6 +89,14 @@ class AgentRemoteTests(unittest.TestCase):
             games = client.list_games()
             self.assertEqual(len(games), 1)
             self.assertEqual(games[0]["appid"], 123456)
+            self.assertIn("header", games[0]["art_slots"])
+
+            # Fetch remote artwork and verify cached file matches
+            art_path = client.fetch_art("steam", 123456, "header")
+            self.assertTrue(os.path.isfile(art_path))
+            with open(art_path, "rb") as fh:
+                self.assertEqual(fh.read(), b"\x89PNG\r\n\x1a\nFAKEPNG")
+            os.unlink(art_path)
 
             matched = match_remote_games(self.local_game, games)
             self.assertEqual(len(matched), 1)

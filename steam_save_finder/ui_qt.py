@@ -268,6 +268,7 @@ class MainWindow(QMainWindow):
     _import_resolved = Signal(object, object, object)
     _update_found = Signal(object, bool)
     _remote_games_loaded = Signal(object)
+    _remote_art_ready = Signal(str, str, str)
 
     def __init__(self, app_icon: QIcon):
         super().__init__()
@@ -296,6 +297,8 @@ class MainWindow(QMainWindow):
         self._selected: Game | None = None
         self._detail_gen = 0
         self._filter_mode = "all"
+        self._device_filter = "all"
+        self._device_keys: list[str] = ["all", "local"]
         self._drive_filter = "all"
         self._drive_keys: list[str] = ["all"]
         self._updating_manifest = False
@@ -309,6 +312,7 @@ class MainWindow(QMainWindow):
         self._import_resolved.connect(self._on_import_resolved)
         self._update_found.connect(self._on_update_found)
         self._remote_games_loaded.connect(self._on_remote_games_loaded)
+        self._remote_art_ready.connect(self._on_remote_art_ready)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -413,7 +417,6 @@ class MainWindow(QMainWindow):
         chip_defs = [("all", "All"), ("steam", "Steam"), ("shortcut", "Non-Steam")]
         if not IS_WINDOWS:
             chip_defs += [("proton", "Proton"), ("native", "Native")]
-        chip_defs.append(("remote", "Remote"))
         for key, label in chip_defs:
             btn = QPushButton(label)
             btn.setCheckable(True)
@@ -424,6 +427,13 @@ class MainWindow(QMainWindow):
             self._chips[key] = btn
         chips_lay.addStretch(1)
         sb_lay.addLayout(chips_lay)
+
+        # Device dropdown (shown whenever remote devices are paired)
+        self._device_dd = QComboBox()
+        self._device_dd.addItems(["All Devices", "This PC"])
+        self._device_dd.currentIndexChanged.connect(self._on_device_changed)
+        self._device_dd.setVisible(bool(self.get_saved_devices()))
+        sb_lay.addWidget(self._device_dd)
 
         # Drive & Sort dropdowns
         ctrl_lay = QHBoxLayout()
@@ -522,6 +532,7 @@ class MainWindow(QMainWindow):
 
     def _on_scan_finished(self, on_done, check_manifest: bool):
         self._all_games = list(self.scanner.games)
+        self._rebuild_device_dropdown()
         self._rebuild_drive_dropdown()
         self._apply_filters()
 
@@ -547,6 +558,8 @@ class MainWindow(QMainWindow):
         devices = self.get_saved_devices()
         if not devices:
             self._remote_games = []
+            self._rebuild_device_dropdown()
+            self._rebuild_drive_dropdown()
             self._apply_filters()
             return
 
@@ -555,7 +568,10 @@ class MainWindow(QMainWindow):
             for dev in devices:
                 try:
                     for rg in RemoteAgentClient(dev).list_games(include_tools=False):
-                        fetched.append(game_from_remote_dict(rg, dev))
+                        g = game_from_remote_dict(rg, dev)
+                        if g.kind == "steam":
+                            g.art.update(self.scanner._library_cache_art(g.appid))
+                        fetched.append(g)
                 except Exception:
                     continue
             self._remote_games_loaded.emit(fetched)
@@ -564,7 +580,39 @@ class MainWindow(QMainWindow):
 
     def _on_remote_games_loaded(self, games: list[Game]):
         self._remote_games = games
+        self._rebuild_device_dropdown()
+        self._rebuild_drive_dropdown()
         self._apply_filters()
+        # Fetch missing header thumbnails in the background
+        for g in games:
+            if not g.art.get("header") and g.is_remote:
+                slots = getattr(g, "remote_art_slots", []) or []
+                slot = "header" if "header" in slots else ("hero" if "hero" in slots else "")
+                if slot:
+                    self._fetch_remote_art_bg(g, slot)
+
+    def _fetch_remote_art_bg(self, game: Game, slot: str):
+        def worker():
+            path = RemoteAgentClient(game.remote_device).fetch_art(game.kind, game.appid, slot)
+            if path:
+                self._remote_art_ready.emit(game.uid, slot, path)
+
+        self._pool.submit(worker)
+
+    def _on_remote_art_ready(self, uid: str, slot: str, path: str):
+        target = next((g for g in self._remote_games if g.uid == uid), None)
+        if not target:
+            return
+        target.art[slot] = path
+        # Refresh matching row thumbnail if visible
+        for idx, g in enumerate(self._filtered_games):
+            if g.uid == uid:
+                item = self._list.item(idx)
+                if item is not None:
+                    self._list.setItemWidget(item, self._build_row_widget(g))
+                break
+        if self._selected and self._selected.uid == uid:
+            self._render_detail(target, self._reports.get(uid))
 
     def _check_updates_background(self):
         def worker():
@@ -627,12 +675,65 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Database Update Failed", self.manifest.error)
 
     # --------------------------------------------------------------- filtering
+    @staticmethod
+    def _dev_key(dev: RemoteDevice) -> str:
+        return dev.device_id or f"{dev.host}:{dev.port}"
+
+    def _rebuild_device_dropdown(self):
+        saved = self.get_saved_devices()
+        has_remote = bool(saved or self._remote_games)
+        self._device_dd.setVisible(has_remote)
+        if not has_remote:
+            self._device_filter = "all"
+            self._device_keys = ["all", "local"]
+            return
+
+        local_count = sum(1 for g in self._all_games if self.config.show_tools or not g.is_tool)
+        remote_counts: dict[str, int] = {}
+        dev_names: dict[str, str] = {}
+        for d in saved:
+            k = self._dev_key(d)
+            dev_names[k] = d.name
+            remote_counts[k] = 0
+        for g in self._remote_games:
+            k = self._dev_key(g.remote_device)
+            dev_names.setdefault(k, g.remote_device.name)
+            remote_counts[k] = remote_counts.get(k, 0) + 1
+
+        keys = ["all", "local"]
+        labels = [
+            f"All Devices ({local_count + len(self._remote_games)})",
+            f"This PC ({local_count})",
+        ]
+        for k in sorted(dev_names.keys(), key=lambda dk: dev_names[dk].lower()):
+            keys.append(k)
+            labels.append(f"{dev_names[k]} ({remote_counts.get(k, 0)})")
+
+        prev = self._device_filter
+        self._device_keys = keys
+        self._device_dd.blockSignals(True)
+        self._device_dd.clear()
+        self._device_dd.addItems(labels)
+        if prev in keys:
+            self._device_dd.setCurrentIndex(keys.index(prev))
+        else:
+            self._device_filter = "all"
+            self._device_dd.setCurrentIndex(0)
+        self._device_dd.blockSignals(False)
+
+    def _active_device_games(self) -> list[Game]:
+        show_tools = self.config.show_tools
+        local_base = [g for g in self._all_games if show_tools or not g.is_tool]
+        if self._device_filter == "local":
+            return local_base
+        if self._device_filter == "all":
+            return local_base + list(self._remote_games)
+        return [g for g in self._remote_games if self._dev_key(g.remote_device) == self._device_filter]
+
     def _rebuild_drive_dropdown(self):
         sys_root = system_drive_root().upper()
         mounts: dict[str, int] = {}
-        for g in self._all_games:
-            if g.is_tool and not self.config.show_tools:
-                continue
+        for g in self._active_device_games():
             mp = g.library.mount if g.library and g.library.mount else system_drive_root()
             mounts[mp] = mounts.get(mp, 0) + 1
 
@@ -661,25 +762,18 @@ class MainWindow(QMainWindow):
         mode = self._filter_mode
         drv = self._drive_filter
 
-        local_base = [g for g in self._all_games if show_tools or not g.is_tool]
-        base = list(self._remote_games) if mode == "remote" else (local_base + list(self._remote_games))
+        base = self._active_device_games()
         filtered = []
         for g in base:
-            if mode == "remote":
-                if not g.is_remote:
-                    continue
-            else:
-                if mode == "steam" and g.kind != "steam":
-                    continue
-                if mode == "shortcut" and g.kind != "shortcut":
-                    continue
-                if mode == "proton" and g.runtime != "proton":
-                    continue
-                if mode == "native" and g.runtime != "native":
-                    continue
+            if mode == "steam" and g.kind != "steam":
+                continue
+            if mode == "shortcut" and g.kind != "shortcut":
+                continue
+            if mode == "proton" and g.runtime != "proton":
+                continue
+            if mode == "native" and g.runtime != "native":
+                continue
             if drv != "all":
-                if g.is_remote:
-                    continue
                 gmp = g.library.mount if g.library and g.library.mount else system_drive_root()
                 if gmp.upper() != drv.upper():
                     continue
@@ -803,6 +897,12 @@ class MainWindow(QMainWindow):
         self._filter_mode = key
         self._apply_filters()
 
+    def _on_device_changed(self, idx: int):
+        if 0 <= idx < len(self._device_keys):
+            self._device_filter = self._device_keys[idx]
+            self._rebuild_drive_dropdown()
+            self._apply_filters()
+
     def _on_drive_changed(self, idx: int):
         if 0 <= idx < len(self._drive_keys):
             self._drive_filter = self._drive_keys[idx]
@@ -923,6 +1023,10 @@ class MainWindow(QMainWindow):
 
         # 1. Hero banner
         self._detail_lay.addWidget(HeroBanner(game, report))
+        if game.is_remote and not game.art.get("hero"):
+            slots = getattr(game, "remote_art_slots", []) or []
+            if "hero" in slots:
+                self._fetch_remote_art_bg(game, "hero")
 
         # 2. Primary Action Bar
         act = QHBoxLayout()
