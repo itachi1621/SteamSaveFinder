@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, AUTHOR, VERSION
+from .agent import DEFAULT_AGENT_PORT, _local_ip_hint
 from .backup import (
     BackupRecord,
     OperationResult,
@@ -35,6 +37,7 @@ from .backup import (
 from .desktop import format_bytes, format_timestamp, open_uri, pretty_path
 from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
 from .platform_win import IS_WINDOWS, system_drive_root
+from .remote import RemoteAgentClient, RemoteDevice, RemoteError, discover_lan_agents, match_remote_games
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport
 from .steam import Game
 from .updater import (
@@ -1535,3 +1538,605 @@ class UpdateDialog(QDialog):
             restart_app()
         else:
             self.accept()
+
+
+# ------------------------------------------------------------- Remote Devices
+
+
+class RemoteDevicesDialog(QDialog):
+    _scan_done = Signal(object)
+    _probe_done = Signal(object, object)
+    _pair_done = Signal(object, object)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._win = window
+        self._discovered: list[RemoteDevice] = []
+        self.setWindowTitle("Remote Devices & Steam Deck Sync")
+        self.resize(650, 610)
+
+        self._scan_done.connect(self._on_scan_done)
+        self._probe_done.connect(self._after_probe)
+        self._pair_done.connect(self._on_paired)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # ---- Discovered & Saved Devices ----
+        dev_card = QFrame()
+        dev_card.setProperty("card", True)
+        d_lay = QVBoxLayout(dev_card)
+        d_lay.setContentsMargins(16, 14, 16, 14)
+        d_lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t = QLabel("Discovered & Saved Devices")
+        t.setProperty("heading", True)
+        hdr.addWidget(t, 1)
+        self._scan_btn = QPushButton("Scan LAN")
+        self._scan_btn.clicked.connect(self._scan_lan)
+        hdr.addWidget(self._scan_btn)
+        d_lay.addLayout(hdr)
+
+        sub = QLabel("Agents running on your Steam Deck or other PCs on this LAN appear automatically.")
+        sub.setProperty("dim", True)
+        sub.setWordWrap(True)
+        d_lay.addWidget(sub)
+
+        self._dev_box = QVBoxLayout()
+        self._dev_box.setSpacing(8)
+        d_lay.addLayout(self._dev_box)
+        root.addWidget(dev_card)
+
+        # ---- Add Manually ----
+        man_card = QFrame()
+        man_card.setProperty("card", True)
+        m_lay = QVBoxLayout(man_card)
+        m_lay.setContentsMargins(16, 12, 16, 12)
+        m_lay.setSpacing(8)
+        mt = QLabel("Add Device Manually (Tailscale / IP)")
+        mt.setProperty("heading", True)
+        m_lay.addWidget(mt)
+
+        m_row = QHBoxLayout()
+        self._host_edit = QLineEdit()
+        self._host_edit.setPlaceholderText("Hostname or IP (e.g. steamdeck or 192.168.1.50)")
+        self._port_edit = QLineEdit(str(DEFAULT_AGENT_PORT))
+        self._port_edit.setFixedWidth(84)
+        add_btn = QPushButton("Add & Connect")
+        add_btn.setProperty("primary", True)
+        add_btn.clicked.connect(self._on_manual_add)
+        m_row.addWidget(self._host_edit, 1)
+        m_row.addWidget(self._port_edit)
+        m_row.addWidget(add_btn)
+        m_lay.addLayout(m_row)
+        root.addWidget(man_card)
+
+        # ---- Host Agent on This Device ----
+        host_card = QFrame()
+        host_card.setProperty("card", True)
+        h_lay = QVBoxLayout(host_card)
+        h_lay.setContentsMargins(16, 12, 16, 12)
+        h_lay.setSpacing(8)
+        ht = QLabel("Host Agent on This PC")
+        ht.setProperty("heading", True)
+        h_lay.addWidget(ht)
+
+        self._agent_chk = QCheckBox("Run background agent so Steam Deck or another PC can connect here")
+        self._agent_chk.setChecked(bool(self._win.local_agent and self._win.local_agent.is_running))
+        self._agent_chk.toggled.connect(self._on_agent_toggled)
+        h_lay.addWidget(self._agent_chk)
+
+        self._pin_chk = QCheckBox("Require optional 6-digit pairing PIN (off = open LAN access)")
+        self._pin_chk.setChecked(self._win.config.agent_require_pin)
+        self._pin_chk.toggled.connect(self._on_pin_toggled)
+        h_lay.addWidget(self._pin_chk)
+
+        self._agent_lbl = QLabel("")
+        self._agent_lbl.setProperty("mono", True)
+        h_lay.addWidget(self._agent_lbl)
+        root.addWidget(host_card)
+        root.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        root.addLayout(foot)
+
+        self._refresh_agent_label()
+        self._render_devices()
+        self._scan_lan()
+
+    def _refresh_agent_label(self):
+        ag = self._win.local_agent
+        if ag and ag.is_running:
+            ip = _local_ip_hint()
+            pin_txt = f"PIN: {ag.pin}" if ag.require_pin else "Open LAN (no PIN)"
+            self._agent_lbl.setText(f"Running on {ip}:{ag.bound_port} · {pin_txt}")
+        else:
+            self._agent_lbl.setText("Agent stopped")
+
+    def _on_agent_toggled(self, checked: bool):
+        if checked:
+            try:
+                self._win.start_local_agent()
+            except Exception as exc:
+                self._agent_chk.setChecked(False)
+                QMessageBox.critical(self, "Could Not Start Agent", str(exc))
+                return
+        else:
+            self._win.stop_local_agent()
+        self._refresh_agent_label()
+
+    def _on_pin_toggled(self, checked: bool):
+        self._win.config.agent_require_pin = checked
+        self._win.config.save()
+        if self._win.local_agent and self._win.local_agent.is_running:
+            self._win.stop_local_agent()
+            self._win.start_local_agent()
+            self._refresh_agent_label()
+
+    def _scan_lan(self):
+        self._scan_btn.setEnabled(False)
+        self._scan_btn.setText("Scanning...")
+        ignore_id = self._win.local_agent.device_id if self._win.local_agent else ""
+
+        def worker():
+            devs = discover_lan_agents(timeout=1.5, ignore_device_id=ignore_id)
+            self._scan_done.emit(devs)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_scan_done(self, devs: list[RemoteDevice]):
+        self._discovered = devs
+        self._scan_btn.setEnabled(True)
+        self._scan_btn.setText("Scan LAN")
+        self._render_devices()
+
+    def _render_devices(self):
+        _clear_layout(self._dev_box)
+        saved = self._win.get_saved_devices()
+        saved_by_key = {(d.device_id or f"{d.host}:{d.port}"): d for d in saved}
+
+        combined: list[tuple[RemoteDevice, bool, bool]] = []
+        seen = set()
+        for d in self._discovered:
+            key = d.device_id or f"{d.host}:{d.port}"
+            seen.add(key)
+            if key in saved_by_key:
+                sd = saved_by_key[key]
+                sd.host, sd.port, sd.name, sd.pin_required = d.host, d.port, d.name, d.pin_required
+                combined.append((sd, True, True))
+            else:
+                combined.append((d, False, True))
+        for key, sd in saved_by_key.items():
+            if key not in seen:
+                combined.append((sd, True, False))
+
+        if not combined:
+            lbl = QLabel("No remote agents found yet. Start the agent on your Steam Deck and click Scan LAN.")
+            lbl.setProperty("dim", True)
+            lbl.setWordWrap(True)
+            self._dev_box.addWidget(lbl)
+            return
+
+        for dev, is_saved, is_online in combined:
+            rf = QFrame()
+            rf.setStyleSheet("QFrame { background-color: #1c1e26; border: 1px solid #2e3140; border-radius: 8px; }")
+            row = QHBoxLayout(rf)
+            row.setContentsMargins(12, 10, 12, 10)
+            col = QVBoxLayout()
+            nl = QLabel(dev.name)
+            nl.setStyleSheet("font-weight: 700; border: none; background: transparent;")
+            parts = [f"{dev.host}:{dev.port}"]
+            if dev.platform:
+                parts.append(dev.platform)
+            parts.append("Online" if is_online else ("Saved" if is_saved else "Found on LAN"))
+            parts.append("PIN required" if dev.pin_required else "No PIN")
+            sl = QLabel(" · ".join(parts))
+            sl.setProperty("dim", True)
+            sl.setStyleSheet("border: none; background: transparent;")
+            col.addWidget(nl)
+            col.addWidget(sl)
+            row.addLayout(col, 1)
+
+            if not is_saved or (dev.pin_required and not dev.token):
+                btn = QPushButton("Pair" if dev.pin_required else "Connect")
+                btn.setProperty("primary", True)
+                btn.clicked.connect(lambda _c=False, d=dev: self._connect_device(d))
+                row.addWidget(btn)
+            else:
+                row.addWidget(_badge("Ready", "success"))
+
+            if is_saved:
+                rm = QPushButton("Remove")
+                rm.setProperty("danger", True)
+                rm.clicked.connect(lambda _c=False, d=dev: self._remove_device(d))
+                row.addWidget(rm)
+
+            self._dev_box.addWidget(rf)
+
+    def _on_manual_add(self):
+        host = self._host_edit.text().strip()
+        if not host:
+            QMessageBox.warning(self, "Hostname Required", "Enter an IP address or hostname.")
+            return
+        try:
+            port = int(self._port_edit.text().strip() or DEFAULT_AGENT_PORT)
+        except ValueError:
+            QMessageBox.warning(self, "Invalid Port", "Port must be a number (default 8765).")
+            return
+        dev = RemoteDevice(device_id="", name=host, host=host, port=port, manual=True)
+        self._connect_device(dev, probe_first=True)
+
+    def _connect_device(self, dev: RemoteDevice, probe_first: bool = False):
+        def worker():
+            try:
+                if probe_first:
+                    RemoteAgentClient(dev).get_info()
+                self._probe_done.emit(dev, None)
+            except Exception as exc:
+                self._probe_done.emit(dev, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_probe(self, dev: RemoteDevice, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Could Not Connect", str(err))
+            return
+        pin = ""
+        if dev.pin_required:
+            pin, ok = QInputDialog.getText(
+                self,
+                f"Pairing PIN for {dev.name}",
+                "Enter the 6-digit pairing PIN shown by the remote agent:",
+            )
+            if not ok:
+                return
+            pin = pin.strip()
+
+        def worker():
+            try:
+                RemoteAgentClient(dev).pair(pin)
+                self._pair_done.emit(dev, None)
+            except Exception as exc:
+                self._pair_done.emit(dev, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_paired(self, dev: RemoteDevice, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Pairing Failed", str(err))
+            return
+        self._win.save_remote_device(dev)
+        self._host_edit.clear()
+        self._render_devices()
+        self._win.toast(f"Connected to {dev.name}")
+
+    def _remove_device(self, dev: RemoteDevice):
+        self._win.remove_remote_device(dev)
+        self._render_devices()
+        self._win.toast(f"Removed {dev.name}")
+
+
+# ------------------------------------------------------- Direct Device Sync
+
+
+class DeviceSyncDialog(QDialog):
+    _games_loaded = Signal(object, object)
+    _saves_loaded = Signal(object, object)
+    _sync_done = Signal(str, object)
+    _rbk_done = Signal(object, object, object)
+
+    def __init__(self, window, local_game: Game, local_report: SaveReport):
+        super().__init__(window)
+        self._win = window
+        self._game = local_game
+        self._report = local_report
+        self._busy = False
+        self._devices: list[RemoteDevice] = []
+        self._remote_games: list[tuple[dict, str]] = []
+        self._remote_locs: list[dict] = []
+
+        self.setWindowTitle(f"Device Sync - {local_game.name}")
+        self.resize(690, 600)
+        self._games_loaded.connect(self._on_remote_games)
+        self._saves_loaded.connect(self._on_remote_saves)
+        self._sync_done.connect(self._on_sync_done)
+        self._rbk_done.connect(self._on_remote_backup_done)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # Device
+        c1 = QFrame()
+        c1.setProperty("card", True)
+        l1 = QVBoxLayout(c1)
+        l1.setContentsMargins(14, 12, 14, 12)
+        h1 = QHBoxLayout()
+        t1 = QLabel("1. Remote Device")
+        t1.setProperty("heading", True)
+        h1.addWidget(t1, 1)
+        mgr = QPushButton("Manage Devices...")
+        mgr.clicked.connect(self._open_devices)
+        h1.addWidget(mgr)
+        l1.addLayout(h1)
+        self._dev_combo = QComboBox()
+        self._dev_combo.currentIndexChanged.connect(lambda _i: self._load_remote_games())
+        l1.addWidget(self._dev_combo)
+        root.addWidget(c1)
+
+        # Direction & Remote Game
+        c2 = QFrame()
+        c2.setProperty("card", True)
+        l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(14, 12, 14, 12)
+        l2.setSpacing(8)
+        t2 = QLabel("2. Direction & Remote Game")
+        t2.setProperty("heading", True)
+        l2.addWidget(t2)
+        self._dir_combo = QComboBox()
+        self._dir_combo.addItems(["Push: This PC -> Remote Device", "Pull: Remote Device -> This PC"])
+        self._dir_combo.currentIndexChanged.connect(lambda _i: self._update_btn_label())
+        l2.addWidget(self._dir_combo)
+        self._rgame_combo = QComboBox()
+        self._rgame_combo.currentIndexChanged.connect(lambda _i: self._load_remote_saves())
+        l2.addWidget(self._rgame_combo)
+        root.addWidget(c2)
+
+        # Folders
+        c3 = QFrame()
+        c3.setProperty("card", True)
+        l3 = QVBoxLayout(c3)
+        l3.setContentsMargins(14, 12, 14, 12)
+        l3.setSpacing(8)
+        t3 = QLabel("3. Save Folders")
+        t3.setProperty("heading", True)
+        l3.addWidget(t3)
+
+        self._local_locs = [l for l in local_report.found if l.folder_exists] + [
+            l for l in local_report.missing if not l.is_config_only
+        ]
+        self._local_combo = QComboBox()
+        for l in self._local_locs:
+            self._local_combo.addItem(f"{pretty_path(l.path)} ({'exists' if l.folder_exists else 'will create'})")
+        if not self._local_locs:
+            self._local_combo.addItem("No local save folder detected")
+        l3.addWidget(QLabel("Local folder:"))
+        l3.addWidget(self._local_combo)
+
+        self._remote_combo = QComboBox()
+        l3.addWidget(QLabel("Remote folder:"))
+        l3.addWidget(self._remote_combo)
+        root.addWidget(c3)
+
+        # Safety options
+        c4 = QFrame()
+        c4.setProperty("card", True)
+        l4 = QVBoxLayout(c4)
+        l4.setContentsMargins(14, 12, 14, 12)
+        l4.setSpacing(6)
+        self._safety_chk = QCheckBox("Auto-backup target saves before syncing (Recommended)")
+        self._safety_chk.setChecked(True)
+        self._clean_chk = QCheckBox("Clean replace destination folder (off = merge & overwrite)")
+        self._clean_chk.setChecked(False)
+        l4.addWidget(self._safety_chk)
+        l4.addWidget(self._clean_chk)
+        root.addWidget(c4)
+        root.addStretch(1)
+
+        foot = QHBoxLayout()
+        self._rbk_btn = QPushButton("Backup Remote")
+        self._rbk_btn.clicked.connect(self._backup_remote)
+        foot.addWidget(self._rbk_btn)
+        foot.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        foot.addWidget(cancel)
+        self._sync_btn = QPushButton("Push Saves")
+        self._sync_btn.setProperty("primary", True)
+        self._sync_btn.clicked.connect(self._run_sync)
+        foot.addWidget(self._sync_btn)
+        root.addLayout(foot)
+
+        self._reload_devices()
+
+    def _open_devices(self):
+        RemoteDevicesDialog(self._win).exec()
+        self._reload_devices()
+
+    def _reload_devices(self):
+        self._devices = self._win.get_saved_devices()
+        self._dev_combo.blockSignals(True)
+        self._dev_combo.clear()
+        for d in self._devices:
+            self._dev_combo.addItem(f"{d.name} ({d.host}:{d.port})")
+        if not self._devices:
+            self._dev_combo.addItem("No devices paired - click Manage Devices")
+        self._dev_combo.blockSignals(False)
+        self._load_remote_games()
+
+    def _current_device(self) -> RemoteDevice | None:
+        i = self._dev_combo.currentIndex()
+        return self._devices[i] if 0 <= i < len(self._devices) else None
+
+    def _load_remote_games(self):
+        dev = self._current_device()
+        self._remote_games = []
+        self._remote_locs = []
+        self._rgame_combo.blockSignals(True)
+        self._rgame_combo.clear()
+        self._remote_combo.clear()
+        if not dev:
+            self._rgame_combo.addItem("Connect a device first")
+            self._rgame_combo.blockSignals(False)
+            return
+        self._rgame_combo.addItem(f"Loading games from {dev.name}...")
+        self._rgame_combo.blockSignals(False)
+
+        def worker():
+            try:
+                games = RemoteAgentClient(dev).list_games()
+                self._games_loaded.emit(games, None)
+            except Exception as exc:
+                self._games_loaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_games(self, games: list[dict] | None, err: Exception | None):
+        self._rgame_combo.blockSignals(True)
+        self._rgame_combo.clear()
+        if err:
+            self._rgame_combo.addItem(f"Error: {err}")
+            self._rgame_combo.blockSignals(False)
+            return
+        matched = match_remote_games(self._game, games or [], self._report.detected_steam_id)
+        matched_uids = {rg["uid"] for rg, _r in matched}
+        choices: list[tuple[dict, str]] = [(rg, f"★ {rg['name']} (#{rg['appid']}) - {r}") for rg, r in matched]
+        for rg in sorted([g for g in (games or []) if g["uid"] not in matched_uids], key=lambda x: x["name"].lower()):
+            choices.append((rg, f"{rg['name']} (#{rg['appid']})"))
+        self._remote_games = choices
+        for _g, lbl in choices:
+            self._rgame_combo.addItem(lbl)
+        if not choices:
+            self._rgame_combo.addItem("No games found on remote device")
+        self._rgame_combo.blockSignals(False)
+        self._load_remote_saves()
+
+    def _current_remote_game(self) -> dict | None:
+        i = self._rgame_combo.currentIndex()
+        return self._remote_games[i][0] if 0 <= i < len(self._remote_games) else None
+
+    def _load_remote_saves(self):
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        self._remote_locs = []
+        self._remote_combo.clear()
+        if not dev or not rg:
+            return
+        self._remote_combo.addItem("Scanning remote saves...")
+
+        def worker():
+            try:
+                data = RemoteAgentClient(dev).get_saves(rg["kind"], int(rg["appid"]))
+                self._saves_loaded.emit(data, None)
+            except Exception as exc:
+                self._saves_loaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_saves(self, data: dict | None, err: Exception | None):
+        self._remote_combo.clear()
+        if err:
+            self._remote_combo.addItem(f"Error: {err}")
+            return
+        locs = [l for l in (data.get("locations") or []) if not l.get("is_config_only")] or (data.get("locations") or [])
+        self._remote_locs = locs
+        for l in locs:
+            lbl = f"{l['path']} ({l.get('files', 0)} files)" if l.get("matched") else f"{l['path']} (will create)"
+            self._remote_combo.addItem(lbl)
+        if not locs:
+            self._remote_combo.addItem("No save folders detected on remote device")
+
+    def _update_btn_label(self):
+        self._sync_btn.setText("Push Saves" if self._dir_combo.currentIndex() == 0 else "Pull Saves")
+
+    def _backup_remote(self):
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        if not dev or not rg or self._busy:
+            return
+        self._busy = True
+        self._rbk_btn.setEnabled(False)
+
+        def worker():
+            try:
+                res = RemoteAgentClient(dev).create_backup(rg["kind"], int(rg["appid"]), note="Triggered remotely")
+                self._rbk_done.emit(dev, res, None)
+            except Exception as exc:
+                self._rbk_done.emit(dev, None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_backup_done(self, dev: RemoteDevice, res: dict | None, err: Exception | None):
+        self._busy = False
+        self._rbk_btn.setEnabled(True)
+        if err:
+            QMessageBox.critical(self, "Remote Backup Failed", str(err))
+            return
+        self._win.toast(f"Backed up {res.get('total_files', 0)} file(s) on {dev.name}")
+
+    def _run_sync(self):
+        if self._busy:
+            return
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        li = self._local_combo.currentIndex()
+        ri = self._remote_combo.currentIndex()
+        if not dev or not rg or li >= len(self._local_locs) or ri >= len(self._remote_locs):
+            QMessageBox.warning(self, "Missing Selection", "Select a device, remote game, and both save folders.")
+            return
+
+        local_loc = self._local_locs[li]
+        remote_loc = self._remote_locs[ri]
+        is_push = self._dir_combo.currentIndex() == 0
+        clean = self._clean_chk.isChecked()
+        safety = self._safety_chk.isChecked()
+
+        if is_push and not local_loc.folder_exists:
+            QMessageBox.warning(self, "No Local Saves", "Selected local save folder does not exist yet.")
+            return
+        if not is_push and not remote_loc.get("matched"):
+            QMessageBox.warning(self, "No Remote Saves", "Selected remote save folder has no files yet.")
+            return
+
+        self._busy = True
+        self._sync_btn.setEnabled(False)
+        self._sync_btn.setText("Syncing...")
+
+        def worker():
+            try:
+                client = RemoteAgentClient(dev)
+                if is_push:
+                    res = client.push_folder(
+                        local_loc.path,
+                        rg["kind"],
+                        int(rg["appid"]),
+                        remote_path=remote_loc["path"],
+                        clean_replace=clean,
+                        safety_backup=safety,
+                    )
+                    msg = f"Pushed {res.get('files_copied', 0)} file(s) ({format_bytes(res.get('bytes_copied', 0))}) to {dev.name}."
+                else:
+                    res = client.pull_to_folder(
+                        rg["kind"],
+                        int(rg["appid"]),
+                        self._game,
+                        local_loc.path,
+                        self._win.backups,
+                        remote_path=remote_loc["path"],
+                        clean_replace=clean,
+                        safety_backup=safety,
+                    )
+                    msg = f"Pulled {res.files_copied} file(s) ({format_bytes(res.bytes_copied)}) from {dev.name}."
+                self._sync_done.emit(msg, None)
+            except Exception as exc:
+                self._sync_done.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sync_done(self, msg: str, err: Exception | None):
+        self._busy = False
+        self._sync_btn.setEnabled(True)
+        self._update_btn_label()
+        if err:
+            QMessageBox.critical(self, "Device Sync Failed", str(err))
+            return
+        self._win.invalidate_game(self._game)
+        self._win.toast(msg)
+        QMessageBox.information(self, "Sync Complete", msg)
+        self.accept()

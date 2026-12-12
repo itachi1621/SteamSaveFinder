@@ -7,6 +7,10 @@ from .platform_win import IS_WINDOWS
 
 def run(argv=None) -> int:
     args = list(sys.argv if argv is None else argv)
+    if "--agent" in args:
+        from .agent import run_agent_cli
+
+        return run_agent_cli(args[1:])
     force_qt = "--qt" in args
     if force_qt:
         args = [a for a in args if a != "--qt"]

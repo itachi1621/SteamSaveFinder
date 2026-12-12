@@ -29,6 +29,7 @@
 | 🗜️ **Backup & Restore** | Creates integrity-verified `.zip` snapshots in `%LOCALAPPDATA%\SteamSaveFinder\backups` (configurable) and restores in **Merge** or **Clean Replace** mode with an automatic safety backup taken first. |
 | ☁️ **Optional Google Drive Sync** | Link your Google account (`drive.file` least-privilege scope) to upload backups to `SteamSaveFinder Backups`, auto-upload new snapshots, download locally, or restore directly from Drive. |
 | 🔀 **Non-Steam to Steam Transfer** | Automatically matches Non-Steam and Steam versions of the same title, maps emulator/in-game saves to Steam Cloud or the Steam version's save folder, detects already-shared `AppData` paths, and backs up existing Steam saves before copying. |
+| 📡 **Steam Deck & LAN Sync** | Automatically discovers Steam Save Finder agents running on your Steam Deck or other PCs on your LAN (with optional PIN pairing) to push or pull saves directly between Windows and Steam Deck. |
 | 🔄 **Built-in Auto Updater** | Checks GitHub Releases on startup, downloads new `SteamSaveFinder.exe` releases with SHA-256 verification and automatic self-replace (or fast-forward `git pull` for git installs). |
 
 ---
@@ -46,6 +47,17 @@ cd SteamSaveFinder
 run_windows.bat
 ```
 On first launch, `run_windows.bat` creates `.venv-win`, installs `PySide6` and `PyYAML`, and launches the app with no console window.
+
+---
+
+## 📡 Steam Deck & Remote Agent (LAN Sync)
+
+Click **Devices** in the top bar to auto-discover a Steam Deck (or another PC) running the Steam Save Finder background agent on your local network, connect with or without a pairing PIN, and click **Device Sync** on any game to push or pull saves directly over your LAN.
+
+You can also run the Windows app as a headless agent:
+```bat
+SteamSaveFinder.exe --agent --no-pin
+```
 
 ---
 

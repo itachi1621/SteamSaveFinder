@@ -30,20 +30,24 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, VERSION
+from .agent import AgentServer
 from .backup import BackupManager, SaveTransferManager
 from .config import Config
 from .desktop import format_bytes, format_timestamp, open_in_file_manager, open_uri, pretty_path
 from .dialogs_qt import (
     AboutDialog,
     BackupRestoreDialog,
+    DeviceSyncDialog,
     GoogleDriveDialog,
     LibrariesDialog,
+    RemoteDevicesDialog,
     TransferDialog,
     UpdateDialog,
 )
 from .gdrive import GoogleDriveClient
 from .manifest import Manifest
 from .platform_win import IS_WINDOWS, system_drive_root
+from .remote import RemoteDevice
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport, SaveResolver
 from .steam import Game, SteamScanner
 from .theme_qt import GRADIENT_COLORS, STYLESHEET
@@ -277,6 +281,7 @@ class MainWindow(QMainWindow):
         self.backups = BackupManager(self.config.effective_backup_dir)
         self.transfers = SaveTransferManager(self.scanner, self.resolver, self.backups)
         self.gdrive = GoogleDriveClient(self.config.gdrive_client_id, self.config.gdrive_client_secret)
+        self.local_agent: AgentServer | None = None
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssf-qt")
 
         self._all_games: list[Game] = []
@@ -345,6 +350,11 @@ class MainWindow(QMainWindow):
         drv_btn.clicked.connect(self._open_drives_dialog)
         hdr.addWidget(drv_btn)
 
+        dev_btn = QPushButton("Devices")
+        dev_btn.setToolTip("Remote Devices & Steam Deck Sync")
+        dev_btn.clicked.connect(self._open_devices_dialog)
+        hdr.addWidget(dev_btn)
+
         menu_btn = QPushButton("☰")
         menu_btn.setProperty("flat", True)
         menu = QMenu(self)
@@ -365,6 +375,10 @@ class MainWindow(QMainWindow):
         act_gd = QAction("Google Drive Sync...", self)
         act_gd.triggered.connect(self._open_gdrive_dialog)
         menu.addAction(act_gd)
+
+        act_dev = QAction("Remote Devices & Steam Deck...", self)
+        act_dev.triggered.connect(self._open_devices_dialog)
+        menu.addAction(act_dev)
 
         menu.addSeparator()
         act_up = QAction("Check for Updates...", self)
@@ -886,6 +900,11 @@ class MainWindow(QMainWindow):
                 tr_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_transfer_dialog(g, r))
                 act.addWidget(tr_btn)
 
+            sync_btn = QPushButton("Device Sync")
+            sync_btn.setToolTip("Push or pull saves directly with a Steam Deck or remote PC")
+            sync_btn.clicked.connect(lambda _c=False, g=game, r=report: self._open_device_sync_dialog(g, r))
+            act.addWidget(sync_btn)
+
         cp_id = QPushButton(f"Copy ID ({game.appid})")
         cp_id.clicked.connect(lambda _c=False, v=str(game.appid): self.copy_text(v, f"Copied App ID {v}"))
         act.addWidget(cp_id)
@@ -1234,6 +1253,60 @@ class MainWindow(QMainWindow):
     def _open_update_dialog(self, info: UpdateInfo | None = None):
         UpdateDialog(self, initial_info=info).exec()
 
+    def _open_devices_dialog(self):
+        RemoteDevicesDialog(self).exec()
+
+    def _open_device_sync_dialog(self, game: Game, report: SaveReport):
+        DeviceSyncDialog(self, game, report).exec()
+
+    def get_saved_devices(self) -> list[RemoteDevice]:
+        return [RemoteDevice.from_dict(d) for d in self.config.remote_devices if d.get("host")]
+
+    def save_remote_device(self, dev: RemoteDevice):
+        key = dev.device_id or f"{dev.host}:{dev.port}"
+        updated = []
+        replaced = False
+        for raw in self.config.remote_devices:
+            existing = RemoteDevice.from_dict(raw)
+            ekey = existing.device_id or f"{existing.host}:{existing.port}"
+            if ekey == key:
+                updated.append(dev.to_dict())
+                replaced = True
+            else:
+                updated.append(raw)
+        if not replaced:
+            updated.append(dev.to_dict())
+        self.config.remote_devices = updated
+        self.config.save()
+
+    def remove_remote_device(self, dev: RemoteDevice):
+        key = dev.device_id or f"{dev.host}:{dev.port}"
+        self.config.remote_devices = [
+            raw for raw in self.config.remote_devices
+            if (raw.get("device_id") or f"{raw.get('host')}:{raw.get('port')}") != key
+        ]
+        self.config.save()
+
+    def start_local_agent(self):
+        if self.local_agent and self.local_agent.is_running:
+            return
+        self.local_agent = AgentServer(
+            port=self.config.agent_port,
+            require_pin=self.config.agent_require_pin,
+            pin=self.config.agent_pin,
+            device_name=self.config.agent_name,
+            config=self.config,
+            scanner=self.scanner,
+            manifest=self.manifest,
+            backups=self.backups,
+        )
+        self.local_agent.start()
+
+    def stop_local_agent(self):
+        if self.local_agent:
+            self.local_agent.stop()
+            self.local_agent = None
+
     def _open_backup_dialog(self, game: Game, report: SaveReport):
         BackupRestoreDialog(self, game, report).exec()
         if self._selected and self._selected.uid == game.uid:
@@ -1307,6 +1380,8 @@ class MainWindow(QMainWindow):
         self.config.window_width = self.width()
         self.config.window_height = self.height()
         self.config.save()
+        if self.local_agent:
+            self.local_agent.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 

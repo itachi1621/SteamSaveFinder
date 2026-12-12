@@ -1,0 +1,171 @@
+"""Unit tests for the headless Remote Agent, optional PIN auth, and LAN push/pull sync."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from steam_save_finder.agent import AgentServer
+from steam_save_finder.backup import BackupManager
+from steam_save_finder.config import Config
+from steam_save_finder.manifest import Manifest
+from steam_save_finder.remote import RemoteAgentClient, RemoteDevice, RemoteError, match_remote_games
+from steam_save_finder.steam import Game, SteamScanner
+
+
+class AgentRemoteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+        # Remote (e.g. Steam Deck) simulated prefix + save
+        self.remote_cd = os.path.join(self.root, "remote_cd")
+        self.remote_save = os.path.join(
+            self.remote_cd, "pfx", "drive_c", "users", "steamuser", "AppData", "LocalLow", "Studio", "TestGame"
+        )
+        os.makedirs(self.remote_save, exist_ok=True)
+        with open(os.path.join(self.remote_save, "deck_slot.sav"), "wb") as fh:
+            fh.write(b"DECK_SAVE_V1")
+
+        # Local (e.g. PC) simulated save folder
+        self.local_save = os.path.join(self.root, "local_save")
+        os.makedirs(self.local_save, exist_ok=True)
+        with open(os.path.join(self.local_save, "pc_slot.sav"), "wb") as fh:
+            fh.write(b"PC_SAVE_V2")
+
+        self.remote_game = Game(
+            kind="steam",
+            appid=123456,
+            name="Test Game",
+            runtime="proton",
+            compatdata=self.remote_cd,
+        )
+        self.local_game = Game(
+            kind="steam",
+            appid=123456,
+            name="Test Game",
+            runtime="proton",
+        )
+
+        self.scanner = SteamScanner(auto_discover=False)
+        self.scanner.games = [self.remote_game]
+        self.manifest = Manifest()
+        self.remote_backups = BackupManager(os.path.join(self.root, "remote_backups"))
+        self.local_backups = BackupManager(os.path.join(self.root, "local_backups"))
+        self.cfg = Config()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_open_lan_agent_no_pin_push_pull_and_backup(self):
+        agent = AgentServer(
+            host="127.0.0.1",
+            port=0,
+            require_pin=False,
+            device_name="Steam Deck Test",
+            config=self.cfg,
+            scanner=self.scanner,
+            manifest=self.manifest,
+            backups=self.remote_backups,
+            enable_discovery=False,
+        )
+        agent.start()
+        try:
+            dev = RemoteDevice(device_id="", name="Deck", host="127.0.0.1", port=agent.bound_port)
+            client = RemoteAgentClient(dev)
+
+            info = client.get_info()
+            self.assertEqual(info["name"], "Steam Deck Test")
+            self.assertFalse(info["pin_required"])
+
+            # No PIN needed
+            client.pair("")
+            games = client.list_games()
+            self.assertEqual(len(games), 1)
+            self.assertEqual(games[0]["appid"], 123456)
+
+            matched = match_remote_games(self.local_game, games)
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0][0]["appid"], 123456)
+
+            # Remote saves inspection
+            saves = client.get_saves("steam", 123456)
+            self.assertTrue(any(l["matched"] for l in saves["locations"]))
+
+            # Trigger remote backup
+            bk = client.create_backup("steam", 123456, note="test remote")
+            self.assertEqual(bk["total_files"], 1)
+            self.assertEqual(len(client.list_backups("steam", 123456)), 1)
+
+            # Pull saves from Deck -> local PC (with safety backup of PC save)
+            pull_res = client.pull_to_folder(
+                "steam",
+                123456,
+                self.local_game,
+                self.local_save,
+                self.local_backups,
+                clean_replace=False,
+                safety_backup=True,
+            )
+            self.assertEqual(pull_res.files_copied, 1)
+            self.assertIsNotNone(pull_res.safety_backup)
+            with open(os.path.join(self.local_save, "deck_slot.sav"), "rb") as fh:
+                self.assertEqual(fh.read(), b"DECK_SAVE_V1")
+
+            # Push saves from PC -> Deck (clean_replace + automatic Deck safety backup)
+            push_res = client.push_folder(
+                self.local_save,
+                "steam",
+                123456,
+                remote_path=self.remote_save,
+                clean_replace=True,
+                safety_backup=True,
+            )
+            self.assertEqual(push_res["files_copied"], 2)
+            self.assertTrue(bool(push_res["safety_backup"]))
+            with open(os.path.join(self.remote_save, "pc_slot.sav"), "rb") as fh:
+                self.assertEqual(fh.read(), b"PC_SAVE_V2")
+        finally:
+            agent.stop()
+
+    def test_pin_protected_agent_enforces_auth(self):
+        agent = AgentServer(
+            host="127.0.0.1",
+            port=0,
+            require_pin=True,
+            pin="654321",
+            device_name="Locked Deck",
+            config=self.cfg,
+            scanner=self.scanner,
+            manifest=self.manifest,
+            backups=self.remote_backups,
+            enable_discovery=False,
+        )
+        agent.start()
+        try:
+            dev = RemoteDevice(device_id="", name="Locked Deck", host="127.0.0.1", port=agent.bound_port)
+            client = RemoteAgentClient(dev)
+
+            info = client.get_info()
+            self.assertTrue(info["pin_required"])
+
+            # Unauthenticated request must fail
+            with self.assertRaises(RemoteError):
+                client.list_games()
+
+            # Wrong PIN must fail
+            with self.assertRaises(RemoteError):
+                client.pair("000000")
+
+            # Correct PIN succeeds and grants token
+            tok = client.pair("654321")
+            self.assertTrue(bool(tok))
+            games = client.list_games()
+            self.assertEqual(len(games), 1)
+        finally:
+            agent.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
