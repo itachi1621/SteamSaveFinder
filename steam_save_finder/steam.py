@@ -88,6 +88,11 @@ class Game:
     user_ids: list = field(default_factory=list)
     detected_steam_id: int = 0  # for non-Steam games: a Steam app id found in game files
     manifest_name: str = ""
+    remote_device: object | None = None  # RemoteDevice when this game lives on a remote agent
+
+    @property
+    def is_remote(self) -> bool:
+        return self.remote_device is not None
 
     @property
     def prefix(self) -> str:
@@ -119,6 +124,9 @@ class Game:
 
     @property
     def uid(self) -> str:
+        if self.remote_device is not None:
+            dev_key = getattr(self.remote_device, "device_id", "") or getattr(self.remote_device, "host", "remote")
+            return f"remote:{dev_key}:{self.kind}:{self.appid}"
         return f"{self.kind}:{self.appid}"
 
 

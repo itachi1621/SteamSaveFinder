@@ -46,6 +46,7 @@
 .badge.native  { background-color: alpha(#26a269, 0.20); color: #2ea86d; }
 .badge.nonsteam{ background-color: alpha(#e66100, 0.20); color: #e66100; }
 .badge.steam   { background-color: alpha(#3584e4, 0.20); color: #4a90e2; }
+.badge.remote  { background-color: alpha(#00b4d8, 0.22); color: #38c9e8; }
 .badge.neutral { background-color: alpha(currentColor, 0.10); }
 .badge.success { background-color: alpha(#26a269, 0.20); color: #2ea86d; }
 .badge.warning { background-color: alpha(#e5a50a, 0.22); color: #c88800; }

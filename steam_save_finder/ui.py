@@ -23,6 +23,7 @@ from .dialogs import (
     BackupRestoreDialog,
     DeviceSyncDialog,
     GoogleDriveDialog,
+    RemoteBackupsDialog,
     RemoteDevicesDialog,
     TransferDialog,
     UpdateDialog,
@@ -30,7 +31,7 @@ from .dialogs import (
 )
 from .gdrive import GoogleDriveClient
 from .manifest import Manifest
-from .remote import RemoteDevice
+from .remote import RemoteAgentClient, RemoteDevice, game_from_remote_dict, match_remote_games, report_from_remote_dict
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport, SaveResolver
 from .steam import Game, Library, SteamScanner
 from .updater import UpdateInfo, apply_git_update, check_for_updates
@@ -301,6 +302,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssf-work")
 
         self._all_games: list[Game] = []
+        self._remote_games: list[Game] = []
         self._reports: dict[str, SaveReport] = {}
         self._selected: Game | None = None
         self._detail_gen = 0
@@ -420,7 +422,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._chip_buttons: dict[str, Gtk.ToggleButton] = {}
         first_chip = None
         for key, label in (("all", "All"), ("steam", "Steam"), ("shortcut", "Non-Steam"),
-                           ("proton", "Proton"), ("native", "Native")):
+                           ("proton", "Proton"), ("native", "Native"), ("remote", "Remote")):
             btn = Gtk.ToggleButton(label=label)
             if first_chip is None:
                 first_chip = btn
@@ -673,14 +675,24 @@ class MainWindow(Adw.ApplicationWindow):
             rb.set_label("Native")
             rb.add_css_class("native")
 
-        # Drive badge (only if non-default drive)
-        drv = _drive_label(game)
+        # Drive / Remote badge
         db = r["drv_badge"]
-        if drv:
-            db.set_label(drv)
+        db.remove_css_class("remote")
+        db.remove_css_class("neutral")
+        if game.is_remote:
+            db.set_label(f"Remote: {game.remote_device.name}")
+            db.add_css_class("remote")
             db.set_visible(True)
+            r["jump_btn"].set_tooltip_text(f"Open remote backups on {game.remote_device.name}")
         else:
-            db.set_visible(False)
+            drv = _drive_label(game)
+            if drv:
+                db.set_label(drv)
+                db.add_css_class("neutral")
+                db.set_visible(True)
+            else:
+                db.set_visible(False)
+            r["jump_btn"].set_tooltip_text("Jump to save folder")
 
         # Placeholder setup
         ph = r["ph_box"]
@@ -761,6 +773,32 @@ class MainWindow(Adw.ApplicationWindow):
             self.update_manifest(force=False)
         if check_manifest and self.config.auto_check_updates:
             self._check_updates_background()
+        self._refresh_remote_games()
+        return False
+
+    def _refresh_remote_games(self):
+        devices = self.get_saved_devices()
+        if not devices:
+            self._remote_games = []
+            self._apply_filters()
+            return
+
+        def worker():
+            fetched: list[Game] = []
+            for dev in devices:
+                try:
+                    raw_games = RemoteAgentClient(dev).list_games(include_tools=False)
+                    for rg in raw_games:
+                        fetched.append(game_from_remote_dict(rg, dev))
+                except Exception:
+                    continue
+            GLib.idle_add(self._on_remote_games_loaded, fetched)
+
+        self._pool.submit(worker)
+
+    def _on_remote_games_loaded(self, games: list[Game]):
+        self._remote_games = games
+        self._apply_filters()
         return False
 
     def _check_updates_background(self):
@@ -859,18 +897,25 @@ class MainWindow(Adw.ApplicationWindow):
         mode = self._filter_mode
         drv = self._drive_filter
 
-        base = [g for g in self._all_games if show_tools or not g.is_tool]
+        local_base = [g for g in self._all_games if show_tools or not g.is_tool]
+        base = list(self._remote_games) if mode == "remote" else (local_base + list(self._remote_games))
         filtered = []
         for g in base:
-            if mode == "steam" and g.kind != "steam":
-                continue
-            if mode == "shortcut" and g.kind != "shortcut":
-                continue
-            if mode == "proton" and g.runtime != "proton":
-                continue
-            if mode == "native" and g.runtime != "native":
-                continue
+            if mode == "remote":
+                if not g.is_remote:
+                    continue
+            else:
+                if mode == "steam" and g.kind != "steam":
+                    continue
+                if mode == "shortcut" and g.kind != "shortcut":
+                    continue
+                if mode == "proton" and g.runtime != "proton":
+                    continue
+                if mode == "native" and g.runtime != "native":
+                    continue
             if drv != "all":
+                if g.is_remote:
+                    continue
                 gmp = g.library.mount if g.library and g.library.mount else "/"
                 if gmp != drv:
                     continue
@@ -886,6 +931,8 @@ class MainWindow(Adw.ApplicationWindow):
                             g.install_dir,
                             g.library.mount if g.library else "",
                             g.category,
+                            g.remote_device.name if g.is_remote else "",
+                            "remote" if g.is_remote else "",
                         ],
                     )
                 ).lower()
@@ -966,6 +1013,9 @@ class MainWindow(Adw.ApplicationWindow):
             self._jump_to_game_saves(game)
 
     def _jump_to_game_saves(self, game: Game):
+        if game.is_remote:
+            self._open_remote_backups_dialog(game)
+            return
         cached = self._reports.get(game.uid)
         if cached:
             self._open_best_for_game(game, cached)
@@ -1031,7 +1081,14 @@ class MainWindow(Adw.ApplicationWindow):
         self._render_detail(game, None)
 
         def worker():
-            rep = self.resolver.resolve(game)
+            if game.is_remote:
+                try:
+                    data = RemoteAgentClient(game.remote_device).get_saves(game.kind, game.appid)
+                    rep = report_from_remote_dict(data)
+                except Exception:
+                    rep = SaveReport(locations=[])
+            else:
+                rep = self.resolver.resolve(game)
             GLib.idle_add(self._on_detail_resolved, gen, game, rep)
 
         self._pool.submit(worker)
@@ -1096,6 +1153,8 @@ class MainWindow(Adw.ApplicationWindow):
         hero_info.set_margin_top(24)
 
         badges = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        if game.is_remote:
+            badges.append(_make_badge(f"Remote · {game.remote_device.name}", "on-hero"))
         badges.append(_make_badge("Steam" if game.kind == "steam" else "Non-Steam", "on-hero"))
         badges.append(_make_badge("Proton" if game.runtime == "proton" else "Native Linux", "on-hero"))
         if game.compat_tool:
@@ -1128,65 +1187,87 @@ class MainWindow(Adw.ApplicationWindow):
         actions.add_css_class("action-bar")
 
         best = report.best if report else None
-        if best:
-            jump_btn = self._icon_label_button("folder-open-symbolic", "Jump to Save Folder")
-            jump_btn.add_css_class("suggested-action")
-            jump_btn.add_css_class("pill")
-            jump_btn.set_tooltip_text(pretty_path(best.path))
-            jump_btn.connect("clicked", lambda _b, l=best: self.open_folder(l.path, l.highlight))
-            actions.append(jump_btn)
-        elif report is None:
-            busy_btn = Gtk.Button(label="Locating saves…", sensitive=False)
-            busy_btn.add_css_class("pill")
-            actions.append(busy_btn)
+        if game.is_remote:
+            rbk_btn = self._icon_label_button("document-save-symbolic", "Remote Backups & Restore")
+            rbk_btn.add_css_class("suggested-action")
+            rbk_btn.add_css_class("pill")
+            rbk_btn.connect("clicked", lambda _b, g=game: self._open_remote_backups_dialog(g))
+            actions.append(rbk_btn)
 
-        if game.install_dir and os.path.isdir(game.install_dir):
-            inst_btn = self._icon_label_button("applications-games-symbolic", "Game Folder")
-            inst_btn.add_css_class("pill")
-            inst_btn.set_tooltip_text(pretty_path(game.install_dir))
-            inst_btn.connect("clicked", lambda _b, p=game.install_dir: self.open_folder(p))
-            actions.append(inst_btn)
+            pull_btn = self._icon_label_button("document-save-as-symbolic", "Pull to This PC")
+            pull_btn.add_css_class("pill")
+            pull_btn.connect("clicked", lambda _b, g=game: self._sync_from_remote_game(g, direction=1))
+            actions.append(pull_btn)
 
-        if game.prefix:
-            user_dir = os.path.join(game.prefix, "drive_c", "users", "steamuser")
-            pfx_target = user_dir if os.path.isdir(user_dir) else game.prefix
-            pfx_btn = self._icon_label_button("folder-templates-symbolic", "Proton Prefix")
-            pfx_btn.add_css_class("pill")
-            pfx_btn.set_tooltip_text(pretty_path(pfx_target))
-            pfx_btn.connect("clicked", lambda _b, p=pfx_target: self.open_folder(p))
-            actions.append(pfx_btn)
+            push_btn = self._icon_label_button("document-send-symbolic", "Push from This PC")
+            push_btn.add_css_class("pill")
+            push_btn.connect("clicked", lambda _b, g=game: self._sync_from_remote_game(g, direction=0))
+            actions.append(push_btn)
 
-        if report is not None:
-            existing_backups = self.backups.list_backups(game)
-            bk_label = f"Backup & Restore ({len(existing_backups)})" if existing_backups else "Backup & Restore"
-            bk_btn = self._icon_label_button("document-save-symbolic", bk_label)
-            bk_btn.add_css_class("pill")
-            bk_btn.set_tooltip_text("Create or restore compressed save backups for this game")
-            bk_btn.connect("clicked", lambda _b, g=game, r=report: self._open_backup_dialog(g, r))
-            actions.append(bk_btn)
+            copy_id_btn = self._icon_label_button("edit-copy-symbolic", f"Copy ID ({game.appid})")
+            copy_id_btn.add_css_class("pill")
+            copy_id_btn.connect("clicked", lambda _b, i=str(game.appid): self.copy_text(i, f"Copied App ID {i}"))
+            actions.append(copy_id_btn)
+        else:
+            if best:
+                jump_btn = self._icon_label_button("folder-open-symbolic", "Jump to Save Folder")
+                jump_btn.add_css_class("suggested-action")
+                jump_btn.add_css_class("pill")
+                jump_btn.set_tooltip_text(pretty_path(best.path))
+                jump_btn.connect("clicked", lambda _b, l=best: self.open_folder(l.path, l.highlight))
+                actions.append(jump_btn)
+            elif report is None:
+                busy_btn = Gtk.Button(label="Locating saves…", sensitive=False)
+                busy_btn.add_css_class("pill")
+                actions.append(busy_btn)
 
-            if game.kind == "shortcut" and report.found:
-                tr_btn = self._icon_label_button("mail-forward-symbolic", "Transfer to Steam…")
-                tr_btn.add_css_class("pill")
-                tr_btn.set_tooltip_text("Transfer saves from this non-Steam game to a Steam version")
-                tr_btn.connect("clicked", lambda _b, g=game, r=report: self._open_transfer_dialog(g, r))
-                actions.append(tr_btn)
+            if game.install_dir and os.path.isdir(game.install_dir):
+                inst_btn = self._icon_label_button("applications-games-symbolic", "Game Folder")
+                inst_btn.add_css_class("pill")
+                inst_btn.set_tooltip_text(pretty_path(game.install_dir))
+                inst_btn.connect("clicked", lambda _b, p=game.install_dir: self.open_folder(p))
+                actions.append(inst_btn)
 
-            sync_btn = self._icon_label_button("network-workgroup-symbolic", "Device Sync")
-            sync_btn.add_css_class("pill")
-            sync_btn.set_tooltip_text("Push or pull saves directly with a Steam Deck or remote PC")
-            sync_btn.connect("clicked", lambda _b, g=game, r=report: self._open_device_sync_dialog(g, r))
-            actions.append(sync_btn)
+            if game.prefix:
+                user_dir = os.path.join(game.prefix, "drive_c", "users", "steamuser")
+                pfx_target = user_dir if os.path.isdir(user_dir) else game.prefix
+                pfx_btn = self._icon_label_button("folder-templates-symbolic", "Proton Prefix")
+                pfx_btn.add_css_class("pill")
+                pfx_btn.set_tooltip_text(pretty_path(pfx_target))
+                pfx_btn.connect("clicked", lambda _b, p=pfx_target: self.open_folder(p))
+                actions.append(pfx_btn)
 
-        copy_id_btn = self._icon_label_button("edit-copy-symbolic", f"Copy ID ({game.appid})")
-        copy_id_btn.add_css_class("pill")
-        copy_id_btn.connect("clicked", lambda _b, i=str(game.appid): self.copy_text(i, f"Copied App ID {i}"))
-        actions.append(copy_id_btn)
+            if report is not None:
+                existing_backups = self.backups.list_backups(game)
+                bk_label = f"Backup & Restore ({len(existing_backups)})" if existing_backups else "Backup & Restore"
+                bk_btn = self._icon_label_button("document-save-symbolic", bk_label)
+                bk_btn.add_css_class("pill")
+                bk_btn.set_tooltip_text("Create or restore compressed save backups for this game")
+                bk_btn.connect("clicked", lambda _b, g=game, r=report: self._open_backup_dialog(g, r))
+                actions.append(bk_btn)
 
-        launch_btn = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Launch via Steam")
-        launch_btn.add_css_class("circular")
-        launch_btn.connect("clicked", lambda _b, u=game.run_uri: self._launch_game(u, game.name))
-        actions.append(launch_btn)
+                if game.kind == "shortcut" and report.found:
+                    tr_btn = self._icon_label_button("mail-forward-symbolic", "Transfer to Steam…")
+                    tr_btn.add_css_class("pill")
+                    tr_btn.set_tooltip_text("Transfer saves from this non-Steam game to a Steam version")
+                    tr_btn.connect("clicked", lambda _b, g=game, r=report: self._open_transfer_dialog(g, r))
+                    actions.append(tr_btn)
+
+                sync_btn = self._icon_label_button("network-workgroup-symbolic", "Device Sync")
+                sync_btn.add_css_class("pill")
+                sync_btn.set_tooltip_text("Push or pull saves directly with a Steam Deck or remote PC")
+                sync_btn.connect("clicked", lambda _b, g=game, r=report: self._open_device_sync_dialog(g, r))
+                actions.append(sync_btn)
+
+            copy_id_btn = self._icon_label_button("edit-copy-symbolic", f"Copy ID ({game.appid})")
+            copy_id_btn.add_css_class("pill")
+            copy_id_btn.connect("clicked", lambda _b, i=str(game.appid): self.copy_text(i, f"Copied App ID {i}"))
+            actions.append(copy_id_btn)
+
+            launch_btn = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Launch via Steam")
+            launch_btn.add_css_class("circular")
+            launch_btn.connect("clicked", lambda _b, u=game.run_uri: self._launch_game(u, game.name))
+            actions.append(launch_btn)
 
         action_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                                            vscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -1204,17 +1285,18 @@ class MainWindow(Adw.ApplicationWindow):
             spin_box.append(Gtk.Label(label="Scanning save locations…"))
             self._detail_box.append(spin_box)
         else:
-            # Show cross-version transfer callout when a matching Steam / Non-Steam pair exists
-            transfer_banner = self._build_transfer_callout(game, report)
-            if transfer_banner is not None:
-                self._detail_box.append(transfer_banner)
+            # Show cross-version transfer callout when a matching Steam / Non-Steam pair exists (local games)
+            if not game.is_remote:
+                transfer_banner = self._build_transfer_callout(game, report)
+                if transfer_banner is not None:
+                    self._detail_box.append(transfer_banner)
 
             found = report.found
             if found:
-                self._detail_box.append(self._build_primary_save_card(found[0]))
+                self._detail_box.append(self._build_primary_save_card(found[0], is_remote=game.is_remote))
                 if len(found) > 1:
                     self._detail_box.append(self._build_locations_group(
-                        _escape("Other Detected Save & Config Locations"), found[1:]
+                        _escape("Other Detected Save & Config Locations"), found[1:], is_remote=game.is_remote
                     ))
             else:
                 self._detail_box.append(self._build_no_saves_card(game, report))
@@ -1234,21 +1316,27 @@ class MainWindow(Adw.ApplicationWindow):
         btn.set_child(box)
         return btn
 
-    def _build_primary_save_card(self, loc: SaveLocation) -> Gtk.Widget:
+    def _build_primary_save_card(self, loc: SaveLocation, is_remote: bool = False) -> Gtk.Widget:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.add_css_class("card")
         card.add_css_class("best-card")
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        eyebrow = Gtk.Label(label="PRIMARY SAVE LOCATION", xalign=0, hexpand=True)
+        eyebrow = Gtk.Label(
+            label="PRIMARY REMOTE SAVE LOCATION" if is_remote else "PRIMARY SAVE LOCATION",
+            xalign=0,
+            hexpand=True,
+        )
         eyebrow.add_css_class("eyebrow")
         top.append(eyebrow)
+        if is_remote:
+            top.append(_make_badge("Remote", "remote"))
         top.append(_make_badge(SOURCE_LABELS.get(loc.source, loc.source), "success"))
         if loc.is_config_only:
             top.append(_make_badge("Config", "warning"))
         card.append(top)
 
-        path_lbl = Gtk.Label(label=pretty_path(loc.path), xalign=0, wrap=True, selectable=True)
+        path_lbl = Gtk.Label(label=loc.path if is_remote else pretty_path(loc.path), xalign=0, wrap=True, selectable=True)
         path_lbl.set_wrap_mode(Pango.WrapMode.CHAR)
         path_lbl.add_css_class("best-path")
         card.append(path_lbl)
@@ -1270,10 +1358,11 @@ class MainWindow(Adw.ApplicationWindow):
 
         btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btns.set_margin_top(4)
-        open_btn = self._icon_label_button("folder-open-symbolic", "Open in File Manager")
-        open_btn.add_css_class("suggested-action")
-        open_btn.connect("clicked", lambda _b, l=loc: self.open_folder(l.path, l.highlight))
-        btns.append(open_btn)
+        if not is_remote:
+            open_btn = self._icon_label_button("folder-open-symbolic", "Open in File Manager")
+            open_btn.add_css_class("suggested-action")
+            open_btn.connect("clicked", lambda _b, l=loc: self.open_folder(l.path, l.highlight))
+            btns.append(open_btn)
 
         copy_btn = self._icon_label_button("edit-copy-symbolic", "Copy Path")
         copy_btn.connect("clicked", lambda _b, p=loc.path: self.copy_text(p, "Copied save folder path"))
@@ -1281,12 +1370,12 @@ class MainWindow(Adw.ApplicationWindow):
         card.append(btns)
         return card
 
-    def _build_locations_group(self, title: str, locs: list[SaveLocation]) -> Adw.PreferencesGroup:
+    def _build_locations_group(self, title: str, locs: list[SaveLocation], is_remote: bool = False) -> Adw.PreferencesGroup:
         group = Adw.PreferencesGroup(title=title)
         for loc in locs:
             row = Adw.ActionRow()
-            row.set_title(_escape(pretty_path(loc.path)))
-            row.set_title_lines(2)
+            row.set_title(_escape(loc.path if is_remote else pretty_path(loc.path)))
+            row.set_title_lines(0)
 
             sub_parts = [SOURCE_LABELS.get(loc.source, loc.source)]
             if loc.files:
@@ -1298,6 +1387,7 @@ class MainWindow(Adw.ApplicationWindow):
             if loc.note:
                 sub_parts.append(loc.note)
             row.set_subtitle(_escape(" · ".join(sub_parts)))
+            row.set_subtitle_lines(0)
 
             if loc.is_config_only:
                 row.add_suffix(_make_badge("Config", "warning"))
@@ -1314,12 +1404,13 @@ class MainWindow(Adw.ApplicationWindow):
             copy_btn.connect("clicked", lambda _b, p=loc.path: self.copy_text(p, "Copied path"))
             row.add_suffix(copy_btn)
 
-            open_btn = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Open in file manager")
-            open_btn.add_css_class("flat")
-            open_btn.set_valign(Gtk.Align.CENTER)
-            open_btn.connect("clicked", lambda _b, l=loc: self.open_folder(l.path, l.highlight))
-            row.add_suffix(open_btn)
-            row.set_activatable_widget(open_btn)
+            if not is_remote:
+                open_btn = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Open in file manager")
+                open_btn.add_css_class("flat")
+                open_btn.set_valign(Gtk.Align.CENTER)
+                open_btn.connect("clicked", lambda _b, l=loc: self.open_folder(l.path, l.highlight))
+                row.add_suffix(open_btn)
+                row.set_activatable_widget(open_btn)
             group.add(row)
         return group
 
@@ -1637,12 +1728,59 @@ class MainWindow(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _open_devices_dialog(self):
-        dlg = RemoteDevicesDialog(self)
+        dlg = RemoteDevicesDialog(self, on_changed=self._refresh_remote_games)
         dlg.present(self)
 
-    def _open_device_sync_dialog(self, game: Game, report: SaveReport):
-        dlg = DeviceSyncDialog(self, game, report)
+    def _open_device_sync_dialog(
+        self,
+        game: Game,
+        report: SaveReport,
+        initial_device: RemoteDevice | None = None,
+        initial_direction: int = 0,
+    ):
+        dlg = DeviceSyncDialog(
+            self,
+            game,
+            report,
+            initial_device=initial_device,
+            initial_direction=initial_direction,
+        )
         dlg.present(self)
+
+    def _open_remote_backups_dialog(self, remote_game: Game):
+        dlg = RemoteBackupsDialog(self, remote_game)
+        dlg.present(self)
+
+    def _sync_from_remote_game(self, remote_game: Game, direction: int = 1):
+        """Find the matching local game on this PC and open DeviceSyncDialog pre-configured."""
+        local_candidates = [g for g in self._all_games if not g.is_tool]
+        local_match = next(
+            (g for g in local_candidates if g.kind == remote_game.kind and g.appid == remote_game.appid),
+            None,
+        )
+        if local_match is None:
+            local_match = next(
+                (g for g in local_candidates if g.name.lower() == remote_game.name.lower()),
+                None,
+            )
+        if local_match is None:
+            show_error_dialog(
+                self,
+                "Game Not Installed Locally",
+                f"Could not find a local copy of '{remote_game.name}' on this computer to sync with.",
+            )
+            return
+
+        rep = self._reports.get(local_match.uid)
+        if rep is None:
+            rep = self.resolver.resolve(local_match)
+            self._reports[local_match.uid] = rep
+        self._open_device_sync_dialog(
+            local_match,
+            rep,
+            initial_device=remote_game.remote_device,
+            initial_direction=direction,
+        )
 
     def get_saved_devices(self) -> list[RemoteDevice]:
         return [RemoteDevice.from_dict(d) for d in self.config.remote_devices if d.get("host")]

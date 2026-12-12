@@ -1307,8 +1307,8 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
         self._dev_rows: list[Gtk.Widget] = []
 
         self.set_title("Remote Devices & Steam Deck Sync")
-        self.set_content_width(640)
-        self.set_content_height(600)
+        self.set_content_width(700)
+        self.set_content_height(620)
 
         page = Adw.PreferencesPage()
         self.add(page)
@@ -1472,6 +1472,7 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
                 title=_escape(dev.name),
                 subtitle=_escape(" · ".join(parts)),
             )
+            row.set_subtitle_lines(0)
             row.add_prefix(Gtk.Image.new_from_icon_name("network-workgroup-symbolic"))
 
             if not is_saved or (dev.pin_required and not dev.token):
@@ -1583,19 +1584,27 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
 class DeviceSyncDialog(Adw.PreferencesDialog):
     """Push or pull saves directly between this machine and a paired Steam Deck / remote PC."""
 
-    def __init__(self, window, local_game: Game, local_report: SaveReport):
+    def __init__(
+        self,
+        window,
+        local_game: Game,
+        local_report: SaveReport,
+        initial_device: RemoteDevice | None = None,
+        initial_direction: int = 0,
+    ):
         super().__init__()
         self._win = window
         self._game = local_game
         self._report = local_report
+        self._initial_device = initial_device
         self._busy = False
         self._devices: list[RemoteDevice] = []
         self._remote_games: list[tuple[dict, str]] = []
         self._remote_locs: list[dict] = []
 
         self.set_title(f"Sync with Device - {local_game.name}")
-        self.set_content_width(680)
-        self.set_content_height(640)
+        self.set_content_width(760)
+        self.set_content_height(680)
 
         page = Adw.PreferencesPage()
         self.add(page)
@@ -1619,6 +1628,8 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
             "Push: This Device -> Remote Device",
             "Pull: Remote Device -> This Device",
         ]))
+        if initial_direction in (0, 1):
+            self._dir_combo.set_selected(initial_direction)
         self._dir_combo.connect("notify::selected", lambda *_: self._update_action_label())
         g_group.add(self._dir_combo)
 
@@ -1634,15 +1645,27 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
         ]
         self._local_combo = Adw.ComboRow(title="Local Save Folder")
         local_labels = [
-            f"{pretty_path(l.path)} ({'exists' if l.folder_exists else 'will create'})"
+            f"{os.path.basename(l.path.rstrip('/')) or l.path} ({l.files} files)"
+            if l.folder_exists
+            else f"{os.path.basename(l.path.rstrip('/')) or l.path} (will create)"
             for l in self._local_locs
         ] or ["No local save folder detected"]
         self._local_combo.set_model(Gtk.StringList.new(local_labels))
+        self._local_combo.connect("notify::selected", lambda *_: self._update_path_previews())
         f_group.add(self._local_combo)
+
+        self._local_path_row = Adw.ActionRow(title="Full Local Path", subtitle="")
+        self._local_path_row.set_subtitle_lines(0)
+        f_group.add(self._local_path_row)
 
         self._remote_combo = Adw.ComboRow(title="Remote Save Folder")
         self._remote_combo.set_model(Gtk.StringList.new(["Loading..."]))
+        self._remote_combo.connect("notify::selected", lambda *_: self._update_path_previews())
         f_group.add(self._remote_combo)
+
+        self._remote_path_row = Adw.ActionRow(title="Full Remote Path", subtitle="")
+        self._remote_path_row.set_subtitle_lines(0)
+        f_group.add(self._remote_path_row)
         page.add(f_group)
 
         # ---- Step 4: Safety & Run ----
@@ -1681,6 +1704,8 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
         page.add(opt_group)
 
         self._reload_devices()
+        self._update_action_label()
+        self._update_path_previews()
 
     def _open_devices(self):
         dlg = RemoteDevicesDialog(self._win, on_changed=self._reload_devices)
@@ -1690,7 +1715,14 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
         self._devices = self._win.get_saved_devices()
         labels = [f"{d.name} ({d.host}:{d.port})" for d in self._devices] or ["No devices paired - click Manage Devices"]
         self._dev_combo.set_model(Gtk.StringList.new(labels))
-        self._dev_combo.set_selected(0)
+        sel_idx = 0
+        if self._initial_device:
+            want_key = self._initial_device.device_id or f"{self._initial_device.host}:{self._initial_device.port}"
+            for i, d in enumerate(self._devices):
+                if (d.device_id or f"{d.host}:{d.port}") == want_key:
+                    sel_idx = i
+                    break
+        self._dev_combo.set_selected(sel_idx)
         self._load_remote_games()
 
     def _current_device(self) -> RemoteDevice | None:
@@ -1764,12 +1796,36 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
             locs = data.get("locations") or []
         self._remote_locs = locs
         labels = [
-            f"{l['path']} ({l.get('files', 0)} files)" if l.get("matched") else f"{l['path']} (will create)"
+            f"{os.path.basename(l['path'].rstrip('/')) or l['path']} ({l.get('files', 0)} files)"
+            if l.get("matched")
+            else f"{os.path.basename(l['path'].rstrip('/')) or l['path']} (will create)"
             for l in locs
         ] or ["No save folders detected on remote device"]
         self._remote_combo.set_model(Gtk.StringList.new(labels))
         self._remote_combo.set_selected(0)
+        self._update_path_previews()
         return False
+
+    def _update_path_previews(self):
+        li = self._local_combo.get_selected()
+        if 0 <= li < len(self._local_locs):
+            loc = self._local_locs[li]
+            meta = f"{loc.files:,} files · {format_bytes(loc.size)}" if loc.folder_exists else "will be created on pull"
+            self._local_path_row.set_subtitle(_escape(f"{pretty_path(loc.path)}\n{meta}"))
+        else:
+            self._local_path_row.set_subtitle("No local save folder detected")
+
+        ri = self._remote_combo.get_selected()
+        if 0 <= ri < len(self._remote_locs):
+            rl = self._remote_locs[ri]
+            meta = (
+                f"{rl.get('files', 0):,} files · {format_bytes(rl.get('size', 0))}"
+                if rl.get("matched")
+                else "will be created on push"
+            )
+            self._remote_path_row.set_subtitle(_escape(f"{rl['path']}\n{meta}"))
+        else:
+            self._remote_path_row.set_subtitle("No remote save folder selected")
 
     def _update_action_label(self):
         is_push = self._dir_combo.get_selected() == 0
@@ -1876,6 +1932,209 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
             self._win._select_game(self._game, force=True)
         self._win.toast(msg)
         done = Adw.AlertDialog(heading="Sync Complete", body=msg)
+        done.add_response("ok", "Done")
+        done.set_default_response("ok")
+        done.present(self)
+        return False
+
+
+# ------------------------------------------------------- Remote Backups Dialog
+
+
+class RemoteBackupsDialog(Adw.PreferencesDialog):
+    """Create, list, and restore backups directly on a remote Steam Deck or PC."""
+
+    def __init__(self, window, remote_game: Game):
+        super().__init__()
+        self._win = window
+        self._game = remote_game
+        self._device: RemoteDevice = remote_game.remote_device
+        self._busy = False
+        self._rows: list[Gtk.Widget] = []
+
+        self.set_title(f"Remote Backups ({self._device.name}) - {remote_game.name}")
+        self.set_content_width(680)
+        self.set_content_height(560)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        create_group = Adw.PreferencesGroup(
+            title=f"Create Backup on {self._device.name}",
+            description=_escape(f"Snapshots {remote_game.name}'s save files directly on {self._device.name}."),
+        )
+        self._note_entry = Adw.EntryRow(title="Optional Label / Note")
+        create_group.add(self._note_entry)
+
+        act_row = Adw.ActionRow(title="Snapshot Remote Saves")
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_valign(Gtk.Align.CENTER)
+        self._spinner.set_visible(False)
+        act_row.add_suffix(self._spinner)
+
+        self._create_btn = Gtk.Button(label="Create Remote Backup")
+        self._create_btn.add_css_class("suggested-action")
+        self._create_btn.set_valign(Gtk.Align.CENTER)
+        self._create_btn.connect("clicked", lambda *_: self._create_backup())
+        act_row.add_suffix(self._create_btn)
+        create_group.add(act_row)
+        page.add(create_group)
+
+        self._list_group = Adw.PreferencesGroup(
+            title=f"Saved Backups on {self._device.name}",
+            description="Restore any snapshot directly on the remote device (takes an automatic safety backup first).",
+        )
+        ref_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh remote backups")
+        ref_btn.add_css_class("flat")
+        ref_btn.set_valign(Gtk.Align.CENTER)
+        ref_btn.connect("clicked", lambda *_: self._refresh())
+        self._list_group.set_header_suffix(ref_btn)
+        page.add(self._list_group)
+
+        self._refresh()
+
+    def _clear_rows(self):
+        for r in self._rows:
+            self._list_group.remove(r)
+        self._rows.clear()
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._create_btn.set_sensitive(not busy)
+        self._spinner.set_visible(busy)
+        if busy:
+            self._spinner.start()
+        else:
+            self._spinner.stop()
+
+    def _refresh(self):
+        self._clear_rows()
+        loading = Adw.ActionRow(title=f"Loading backups from {self._device.name}...")
+        self._list_group.add(loading)
+        self._rows.append(loading)
+
+        def worker():
+            try:
+                recs = RemoteAgentClient(self._device).list_backups(self._game.kind, self._game.appid)
+                GLib.idle_add(self._on_listed, recs, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_listed, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_listed(self, recs: list[dict] | None, err: Exception | None):
+        self._clear_rows()
+        if err:
+            r = Adw.ActionRow(title="Could not load remote backups", subtitle=_escape(str(err)))
+            r.set_subtitle_lines(0)
+            self._list_group.add(r)
+            self._rows.append(r)
+            return False
+        if not recs:
+            r = Adw.ActionRow(title="No Backups on Remote Device Yet")
+            self._list_group.add(r)
+            self._rows.append(r)
+            return False
+
+        for rec in recs:
+            t_parts = [format_timestamp(float(rec.get("created_at") or 0))]
+            if rec.get("note"):
+                t_parts.append(str(rec["note"]))
+            elif rec.get("auto_safety"):
+                t_parts.append("Automatic safety backup")
+            s_parts = [
+                f"{int(rec.get('total_files') or 0):,} files",
+                f"{format_bytes(int(rec.get('total_size') or 0))} ({format_bytes(int(rec.get('archive_size') or 0))} zipped)",
+            ]
+            row = Adw.ActionRow(title=_escape(" - ".join(t_parts)), subtitle=_escape(" · ".join(s_parts)))
+            row.set_subtitle_lines(0)
+
+            rst = Gtk.Button(label="Restore")
+            rst.add_css_class("suggested-action")
+            rst.set_valign(Gtk.Align.CENTER)
+            rst.connect("clicked", lambda _b, r=rec: self._confirm_restore(r))
+            row.add_suffix(rst)
+            self._list_group.add(row)
+            self._rows.append(row)
+        return False
+
+    def _create_backup(self):
+        if self._busy:
+            return
+        self._set_busy(True)
+        note = self._note_entry.get_text().strip()
+
+        def worker():
+            try:
+                res = RemoteAgentClient(self._device).create_backup(self._game.kind, self._game.appid, note=note)
+                GLib.idle_add(self._on_created, res, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_created, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_created(self, res: dict | None, err: Exception | None):
+        self._set_busy(False)
+        if err:
+            show_error_dialog(self, "Remote Backup Failed", str(err))
+            return False
+        self._note_entry.set_text("")
+        self._win.toast(f"Created backup on {self._device.name} ({res.get('total_files', 0)} files)")
+        self._refresh()
+        return False
+
+    def _confirm_restore(self, rec: dict):
+        if self._busy:
+            return
+        dlg = Adw.AlertDialog(
+            heading=f"Restore Backup on {self._device.name}?",
+            body=f"Restore {rec.get('total_files', 0)} file(s) from {rec.get('id')} onto {self._device.name}?",
+        )
+        opts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        safety_chk = Gtk.CheckButton(label="Create automatic safety backup on remote device first")
+        safety_chk.set_active(True)
+        clean_chk = Gtk.CheckButton(label="Clean replace destination folder")
+        clean_chk.set_active(False)
+        opts.append(safety_chk)
+        opts.append(clean_chk)
+        dlg.set_extra_child(opts)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("restore", "Restore")
+        dlg.set_response_appearance("restore", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("cancel")
+        dlg.connect(
+            "response",
+            lambda _d, r: self._run_restore(rec["id"], clean_chk.get_active(), safety_chk.get_active())
+            if r == "restore"
+            else None,
+        )
+        dlg.present(self)
+
+    def _run_restore(self, backup_id: str, clean: bool, safety: bool):
+        self._set_busy(True)
+
+        def worker():
+            try:
+                res = RemoteAgentClient(self._device).restore_backup(
+                    self._game.kind, self._game.appid, backup_id, clean_replace=clean, safety_backup=safety
+                )
+                GLib.idle_add(self._on_restored, res, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_restored, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_restored(self, res: dict | None, err: Exception | None):
+        self._set_busy(False)
+        if err:
+            show_error_dialog(self, "Remote Restore Failed", str(err))
+            return False
+        self._refresh()
+        msg = f"Restored {res.get('files_copied', 0)} file(s) on {self._device.name}."
+        if res.get("safety_backup"):
+            msg += f"\nSafety backup: {res['safety_backup']}"
+        self._win.toast(msg.splitlines()[0])
+        done = Adw.AlertDialog(heading="Remote Restore Complete", body=msg)
         done.add_response("ok", "Done")
         done.set_default_response("ok")
         done.present(self)
