@@ -2,6 +2,7 @@ FROM ubuntu:24.04
 
 LABEL org.opencontainers.image.title="Steam Save Finder" \
       org.opencontainers.image.description="List installed Steam and non-Steam games across drives, jump to save files, back up/restore, and transfer saves" \
+      org.opencontainers.image.source="https://github.com/itachi1621/SteamSaveFinder" \
       org.opencontainers.image.authors="itachi1621" \
       org.opencontainers.image.licenses="MIT"
 

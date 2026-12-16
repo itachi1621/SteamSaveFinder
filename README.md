@@ -113,9 +113,9 @@ Google Drive sync is completely optional and uses only Python's standard library
 
 ## 🐳 Running with Docker
 
-Build the container image locally:
+Pull the prebuilt image from GitHub Container Registry (or build locally with `docker build -t steam-save-finder .`):
 ```bash
-docker build -t steam-save-finder .
+docker pull ghcr.io/itachi1621/steamsavefinder:latest
 ```
 
 Run with X11, your home directory, any secondary drives (e.g. `/mnt/storage`), and your host D-Bus session (so **Open in File Manager** opens your host file manager):
@@ -133,7 +133,7 @@ docker run --rm \
   -v "$HOME:$HOME" \
   -v /mnt/storage:/mnt/storage \
   --device /dev/dri:/dev/dri \
-  steam-save-finder
+  ghcr.io/itachi1621/steamsavefinder:latest
 ```
 
 > 💡 **Tips:**
