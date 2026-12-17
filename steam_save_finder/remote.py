@@ -189,6 +189,89 @@ class RemoteAgentClient:
             timeout=120,
         )
 
+    def get_gdrive_status(self) -> dict:
+        return self._req_json("GET", "/api/gdrive/status", timeout=10)
+
+    def configure_gdrive(
+        self,
+        client_id: str,
+        client_secret: str = "",
+        auto_upload: bool = False,
+        token: dict | None = None,
+    ) -> dict:
+        payload: dict = {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "auto_upload": auto_upload,
+        }
+        if token:
+            payload["token"] = token
+        return self._req_json("POST", "/api/gdrive/config", payload, timeout=15)
+
+    def signout_gdrive(self) -> dict:
+        return self._req_json("POST", "/api/gdrive/signout", {}, timeout=10)
+
+    def download_backup_to_dir(self, kind: str, appid: int, backup_id: str, dest_dir: str) -> str:
+        """Download a remote backup .zip straight into any local directory (even if game is not installed)."""
+        if not dest_dir or not os.path.isdir(dest_dir):
+            raise RemoteError(f"Destination folder does not exist: {dest_dir}")
+        safe_id = os.path.basename(backup_id) or "remote_backup.zip"
+        dest_path = os.path.join(dest_dir, safe_id)
+        url = f"{self.base_url}/api/games/{kind}/{appid}/backups/{urllib.parse.quote(backup_id)}/download"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+
+        fd, tmp_zip = tempfile.mkstemp(dir=dest_dir, prefix=".tmp_rbk_", suffix=".zip")
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise RemoteError(f"Downloaded remote backup is corrupted ({bad}).")
+            os.replace(tmp_zip, dest_path)
+            return dest_path
+        except Exception as exc:
+            try:
+                os.unlink(tmp_zip)
+            except OSError:
+                pass
+            if isinstance(exc, RemoteError):
+                raise
+            raise RemoteError(f"Could not download remote backup: {exc}") from exc
+
+    def pull_zip_to_dir(self, kind: str, appid: int, game_name: str, dest_dir: str, remote_path: str = "") -> str:
+        """Download a remote game's live save folder as a .zip into any local PC folder."""
+        if not dest_dir or not os.path.isdir(dest_dir):
+            raise RemoteError(f"Destination folder does not exist: {dest_dir}")
+        import datetime, re
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", game_name.strip()).strip("._-")[:40] or f"app_{appid}"
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest_path = os.path.join(dest_dir, f"{slug}_{appid}_{ts}.zip")
+        params = f"?{urllib.parse.urlencode({'path': remote_path})}" if remote_path else ""
+        req = urllib.request.Request(
+            f"{self.base_url}/api/games/{kind}/{appid}/pull{params}",
+            headers=self._headers(),
+            method="GET",
+        )
+        fd, tmp_zip = tempfile.mkstemp(dir=dest_dir, prefix=".tmp_rpull_", suffix=".zip")
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise RemoteError(f"Downloaded save archive is corrupted ({bad}).")
+            os.replace(tmp_zip, dest_path)
+            return dest_path
+        except Exception as exc:
+            try:
+                os.unlink(tmp_zip)
+            except OSError:
+                pass
+            if isinstance(exc, RemoteError):
+                raise
+            raise RemoteError(f"Could not download saves from {self.device.name}: {exc}") from exc
+
     def fetch_art(self, kind: str, appid: int, slot: str) -> str:
         """Download a remote game's artwork into the local disk cache and return its local path."""
         cache_dir = os.path.join(CACHE_DIR, "remote_art")

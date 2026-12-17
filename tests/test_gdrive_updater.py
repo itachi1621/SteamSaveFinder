@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from steam_save_finder.gdrive import DriveError, GoogleDriveClient, parse_credentials_json
-from steam_save_finder.updater import UpdateInfo, _parse_version, apply_git_update, check_for_updates
+from steam_save_finder.updater import UpdateInfo, _parse_version, apply_git_update, check_for_updates, summarize_changes
 
 
 class GDriveAndUpdaterTests(unittest.TestCase):
@@ -79,6 +79,18 @@ class GDriveAndUpdaterTests(unittest.TestCase):
             with self.assertRaises(Exception) as ctx:
                 apply_git_update(info)
             self.assertIn("uncommitted", str(ctx.exception).lower())
+
+    def test_summarize_changes_user_friendly(self):
+        commits = [
+            "50de25e bump version to 1.2.1",
+            "de9c8e3 add device dropdown filter and remote game thumbnails",
+            "dd77174 add remote filter, remote backups dialog, and fix truncated sync paths",
+            "abc1234 Merge branch 'main' into testing",
+        ]
+        highlights = summarize_changes(commits)
+        self.assertEqual(len(highlights), 2)
+        self.assertEqual(highlights[0], "Add device dropdown filter and remote game thumbnails")
+        self.assertTrue(all("50de25e" not in h and "bump version" not in h.lower() for h in highlights))
 
     def test_git_update_check_detects_behind_commits(self):
         def fake_git(_repo, *args, **_kw):

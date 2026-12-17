@@ -6,7 +6,7 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -1146,18 +1146,33 @@ class AboutDialog(QDialog):
 
 class GoogleDriveDialog(QDialog):
     _signin_finished = Signal(str, object)
+    _backups_loaded = Signal(object, object)
+    _backup_downloaded = Signal(str, object)
+    _backup_deleted = Signal(object)
 
     def __init__(self, window):
         super().__init__(window)
         self._win = window
         self._busy = False
         self.setWindowTitle("Google Drive Cloud Sync")
-        self.resize(620, 560)
+        self.resize(680, 660)
         self._signin_finished.connect(self._on_signin_done)
+        self._backups_loaded.connect(self._on_backups_loaded)
+        self._backup_downloaded.connect(self._on_backup_downloaded)
+        self._backup_deleted.connect(self._on_backup_deleted)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 6, 0)
+        body_lay.setSpacing(12)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
 
         # Account card
         acct = QFrame()
@@ -1186,7 +1201,35 @@ class GoogleDriveDialog(QDialog):
         self._auto_chk.setChecked(self._win.config.gdrive_auto_upload)
         self._auto_chk.toggled.connect(self._on_auto_toggled)
         a_lay.addWidget(self._auto_chk)
-        root.addWidget(acct)
+        body_lay.addWidget(acct)
+
+        # Cloud Backup Browser card (all games, even ones not installed locally)
+        self._cloud_card = QFrame()
+        self._cloud_card.setProperty("card", True)
+        cl_lay = QVBoxLayout(self._cloud_card)
+        cl_lay.setContentsMargins(16, 14, 16, 14)
+        cl_lay.setSpacing(8)
+
+        cl_hdr = QHBoxLayout()
+        cl_title = QLabel("Backed Up Saves on Google Drive")
+        cl_title.setProperty("heading", True)
+        cl_hdr.addWidget(cl_title, 1)
+        self._cloud_ref_btn = QPushButton("Refresh")
+        self._cloud_ref_btn.clicked.connect(self._refresh_cloud_backups)
+        cl_hdr.addWidget(self._cloud_ref_btn)
+        cl_lay.addLayout(cl_hdr)
+
+        cl_sub = QLabel(
+            "Download any cloud backup to a local folder (even if the game is not installed on this PC) or remove old backups."
+        )
+        cl_sub.setProperty("dim", True)
+        cl_sub.setWordWrap(True)
+        cl_lay.addWidget(cl_sub)
+
+        self._cloud_box = QVBoxLayout()
+        self._cloud_box.setSpacing(8)
+        cl_lay.addLayout(self._cloud_box)
+        body_lay.addWidget(self._cloud_card)
 
         # Credentials card
         cred = QFrame()
@@ -1235,8 +1278,8 @@ class GoogleDriveDialog(QDialog):
         guide.setProperty("dim", True)
         guide.setWordWrap(True)
         c_lay.addWidget(guide)
-        root.addWidget(cred)
-        root.addStretch(1)
+        body_lay.addWidget(cred)
+        body_lay.addStretch(1)
 
         foot = QHBoxLayout()
         foot.addStretch(1)
@@ -1246,6 +1289,7 @@ class GoogleDriveDialog(QDialog):
         root.addLayout(foot)
 
         self._refresh_status()
+        self._refresh_cloud_backups()
 
     def _refresh_status(self):
         gd = self._win.gdrive
@@ -1266,6 +1310,141 @@ class GoogleDriveDialog(QDialog):
             self._auth_btn.setProperty("primary", True)
         self._auth_btn.style().unpolish(self._auth_btn)
         self._auth_btn.style().polish(self._auth_btn)
+
+    def _refresh_cloud_backups(self):
+        _clear_layout(self._cloud_box)
+        if not self._win.gdrive.is_signed_in:
+            self._cloud_card.setVisible(False)
+            return
+        self._cloud_card.setVisible(True)
+        self._cloud_ref_btn.setEnabled(False)
+        lbl = QLabel("Loading backups from Google Drive...")
+        lbl.setProperty("dim", True)
+        self._cloud_box.addWidget(lbl)
+
+        def worker():
+            try:
+                recs = self._win.gdrive.list_backups(None)
+                self._backups_loaded.emit(recs, None)
+            except Exception as exc:
+                self._backups_loaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_backups_loaded(self, recs: list[CloudBackupRecord] | None, err: Exception | None):
+        self._cloud_ref_btn.setEnabled(True)
+        _clear_layout(self._cloud_box)
+        if err:
+            lbl = QLabel(f"Could not load Google Drive backups: {err}")
+            lbl.setProperty("dim", True)
+            lbl.setWordWrap(True)
+            self._cloud_box.addWidget(lbl)
+            return
+        if not recs:
+            lbl = QLabel("No save backups stored on Google Drive yet.")
+            lbl.setProperty("dim", True)
+            self._cloud_box.addWidget(lbl)
+            return
+
+        for crec in recs:
+            rf = QFrame()
+            rf.setStyleSheet("QFrame { background-color: #1c1e26; border: 1px solid #2e3140; border-radius: 8px; }")
+            row = QHBoxLayout(rf)
+            row.setContentsMargins(12, 10, 12, 10)
+            row.setSpacing(8)
+
+            info = QVBoxLayout()
+            game_title = crec.game_name or crec.name
+            if crec.appid:
+                game_title = f"{game_title} (#{crec.appid})"
+            tl = QLabel(game_title)
+            tl.setStyleSheet("font-weight: 600; border: none; background: transparent;")
+            tl.setWordWrap(True)
+            info.addWidget(tl)
+
+            parts = []
+            if crec.created_at:
+                parts.append(format_timestamp(crec.created_at))
+            if crec.note:
+                parts.append(crec.note)
+            if crec.total_files:
+                parts.append(f"{crec.total_files:,} file{'s' if crec.total_files != 1 else ''}")
+            parts.append(f"{format_bytes(crec.size)} zipped")
+            sl = QLabel(" · ".join(parts))
+            sl.setProperty("dim", True)
+            sl.setStyleSheet("border: none; background: transparent;")
+            sl.setWordWrap(True)
+            info.addWidget(sl)
+            row.addLayout(info, 1)
+
+            dl = QPushButton("Download to Folder...")
+            dl.setProperty("primary", True)
+            dl.clicked.connect(lambda _c=False, r=crec: self._download_to_folder(r))
+            row.addWidget(dl)
+
+            dlt = QPushButton("Delete")
+            dlt.setProperty("danger", True)
+            dlt.clicked.connect(lambda _c=False, r=crec: self._confirm_delete_cloud(r))
+            row.addWidget(dlt)
+
+            self._cloud_box.addWidget(rf)
+
+    def _download_to_folder(self, crec: CloudBackupRecord):
+        dest_dir = QFileDialog.getExistingDirectory(self, f"Save {crec.name} to Local Folder")
+        if not dest_dir:
+            return
+        self._win.toast(f"Downloading {crec.name} from Google Drive...")
+
+        def worker():
+            try:
+                out_path = self._win.gdrive.download_to_dir(crec, dest_dir)
+                self._backup_downloaded.emit(out_path, None)
+            except Exception as exc:
+                self._backup_downloaded.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_backup_downloaded(self, out_path: str, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Download Failed", str(err))
+            return
+        self._win.toast(f"Saved backup to {pretty_path(out_path)}")
+        box = QMessageBox(self)
+        box.setWindowTitle("Download Complete")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"Backup saved to:\n{pretty_path(out_path)}")
+        op = box.addButton("Open Folder", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Done", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == op:
+            self._win.open_folder(os.path.dirname(out_path), out_path)
+
+    def _confirm_delete_cloud(self, crec: CloudBackupRecord):
+        ans = QMessageBox.question(
+            self,
+            "Delete Cloud Backup?",
+            f"Permanently delete {crec.name} from Google Drive? Local backups will not be affected.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        def worker():
+            try:
+                self._win.gdrive.delete_backup(crec.file_id)
+                self._backup_deleted.emit(None)
+            except Exception as exc:
+                self._backup_deleted.emit(exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_backup_deleted(self, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Delete Failed", str(err))
+            return
+        self._win.toast("Deleted backup from Google Drive")
+        self._refresh_cloud_backups()
 
     def _on_auto_toggled(self, checked: bool):
         self._win.config.gdrive_auto_upload = checked
@@ -1302,6 +1481,7 @@ class GoogleDriveDialog(QDialog):
         if self._win.gdrive.is_signed_in:
             self._win.gdrive.sign_out()
             self._refresh_status()
+            self._refresh_cloud_backups()
             self._win.toast("Signed out of Google Drive")
             return
 
@@ -1335,6 +1515,7 @@ class GoogleDriveDialog(QDialog):
             QMessageBox.critical(self, "Google Sign-In Failed", str(err))
             return
         self._win.toast(f"Connected to Google Drive ({email or 'signed in'})")
+        self._refresh_cloud_backups()
 
 
 # --------------------------------------------------------------- Update Dialog
@@ -1390,10 +1571,10 @@ class UpdateDialog(QDialog):
         self._commits_card.setProperty("card", True)
         cm_lay = QVBoxLayout(self._commits_card)
         cm_lay.setContentsMargins(16, 12, 16, 12)
-        cm_h = QLabel("Incoming Changes")
+        cm_lay.setSpacing(6)
+        cm_h = QLabel("What's New")
         cm_h.setProperty("heading", True)
         self._commits_lbl = QLabel("")
-        self._commits_lbl.setProperty("mono", True)
         self._commits_lbl.setWordWrap(True)
         cm_lay.addWidget(cm_h)
         cm_lay.addWidget(self._commits_lbl)
@@ -1480,8 +1661,9 @@ class UpdateDialog(QDialog):
             self._sub_lbl.setText(f"{info.current_version} · {info.summary}")
             self._apply_btn.setVisible(False)
 
-        if info.commits:
-            self._commits_lbl.setText("\n".join(info.commits))
+        highlights = info.highlights or info.commits
+        if highlights:
+            self._commits_lbl.setText("\n".join(f"• {h}" for h in highlights))
             self._commits_card.setVisible(True)
         else:
             self._commits_card.setVisible(False)
@@ -1523,7 +1705,7 @@ class UpdateDialog(QDialog):
         if self._info and self._info.mode == "release" and getattr(sys, "frozen", False):
             QMessageBox.information(self, "Restarting to Update", msg)
             self._win.close()
-            QApplication.quit()
+            QTimer.singleShot(150, QApplication.quit)
             return
 
         ans = QMessageBox.question(
@@ -1534,8 +1716,10 @@ class UpdateDialog(QDialog):
             QMessageBox.StandardButton.Yes,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            self._win.close()
             restart_app()
+            self.accept()
+            self._win.close()
+            QTimer.singleShot(150, QApplication.quit)
         else:
             self.accept()
 
@@ -1750,6 +1934,10 @@ class RemoteDevicesDialog(QDialog):
                 row.addWidget(btn)
             else:
                 row.addWidget(_badge("Ready", "success"))
+                gd_btn = QPushButton("Google Drive")
+                gd_btn.setToolTip(f"Configure Google Drive credentials on {dev.name}")
+                gd_btn.clicked.connect(lambda _c=False, d=dev: RemoteGDriveDialog(self._win, d).exec())
+                row.addWidget(gd_btn)
 
             if is_saved:
                 rm = QPushButton("Remove")
@@ -2207,10 +2395,262 @@ class DeviceSyncDialog(QDialog):
 # ------------------------------------------------------- Remote Backups Dialog
 
 
+class RemoteGDriveDialog(QDialog):
+    _status_loaded = Signal(object, object)
+    _action_done = Signal(str, object)
+
+    def __init__(self, window, device: RemoteDevice):
+        super().__init__(window)
+        self._win = window
+        self._device = device
+        self._busy = False
+        self._syncing_chk = False
+
+        self.setWindowTitle(f"Remote Google Drive Setup - {device.name}")
+        self.resize(620, 440)
+        self._status_loaded.connect(self._on_status_loaded)
+        self._action_done.connect(self._on_action_done)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # Status card
+        st_card = QFrame()
+        st_card.setProperty("card", True)
+        s_lay = QVBoxLayout(st_card)
+        s_lay.setContentsMargins(16, 14, 16, 14)
+        s_lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        col = QVBoxLayout()
+        self._st_title = QLabel(f"Checking Google Drive on {device.name}...")
+        self._st_title.setProperty("heading", True)
+        self._st_sub = QLabel("Credentials and login token are saved privately on the remote device.")
+        self._st_sub.setProperty("dim", True)
+        self._st_sub.setWordWrap(True)
+        col.addWidget(self._st_title)
+        col.addWidget(self._st_sub)
+        hdr.addLayout(col, 1)
+
+        self._signout_btn = QPushButton("Disconnect")
+        self._signout_btn.setProperty("danger", True)
+        self._signout_btn.setVisible(False)
+        self._signout_btn.clicked.connect(self._on_signout)
+        hdr.addWidget(self._signout_btn)
+        s_lay.addLayout(hdr)
+
+        self._auto_chk = QCheckBox("Auto-upload new remote backups to Google Drive")
+        self._auto_chk.setEnabled(False)
+        self._auto_chk.toggled.connect(self._on_auto_toggled)
+        s_lay.addWidget(self._auto_chk)
+        root.addWidget(st_card)
+
+        # Send credentials card
+        send_card = QFrame()
+        send_card.setProperty("card", True)
+        sc_lay = QVBoxLayout(send_card)
+        sc_lay.setContentsMargins(16, 14, 16, 14)
+        sc_lay.setSpacing(10)
+
+        sc_t = QLabel("Send Google Drive Login to Remote Device")
+        sc_t.setProperty("heading", True)
+        sc_sub = QLabel(
+            "Useful for a headless Steam Deck or remote PC where opening a browser is inconvenient. "
+            "You can push this PC's active Google Drive login in one click, or send a credentials.json file."
+        )
+        sc_sub.setProperty("dim", True)
+        sc_sub.setWordWrap(True)
+        sc_lay.addWidget(sc_t)
+        sc_lay.addWidget(sc_sub)
+
+        btn_row = QHBoxLayout()
+        self._push_login_btn = QPushButton("Send This PC's Google Drive Login")
+        self._push_login_btn.setProperty("primary", True)
+        self._push_login_btn.clicked.connect(self._on_push_local_login)
+        btn_row.addWidget(self._push_login_btn)
+
+        self._push_json_btn = QPushButton("Send credentials.json...")
+        self._push_json_btn.clicked.connect(self._on_push_json)
+        btn_row.addWidget(self._push_json_btn)
+        btn_row.addStretch(1)
+        sc_lay.addLayout(btn_row)
+        root.addWidget(send_card)
+        root.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        root.addLayout(foot)
+
+        self._refresh_status()
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._push_login_btn.setEnabled(not busy)
+        self._push_json_btn.setEnabled(not busy)
+        self._signout_btn.setEnabled(not busy)
+
+    def _refresh_status(self):
+        self._st_title.setText(f"Checking Google Drive on {self._device.name}...")
+
+        def worker():
+            try:
+                st = RemoteAgentClient(self._device).get_gdrive_status()
+                self._status_loaded.emit(st, None)
+            except Exception as exc:
+                self._status_loaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_status_loaded(self, st: dict | None, err: Exception | None):
+        if err:
+            self._st_title.setText("Could not reach remote agent")
+            self._st_sub.setText(str(err))
+            self._signout_btn.setVisible(False)
+            self._auto_chk.setEnabled(False)
+            return
+
+        signed_in = bool(st.get("signed_in"))
+        configured = bool(st.get("configured"))
+        email = st.get("user_email") or ""
+        auto_up = bool(st.get("auto_upload"))
+
+        if signed_in:
+            self._st_title.setText(f"Connected on {self._device.name}")
+            self._st_sub.setText(f"Signed in as {email or 'Google account'} (credentials & token stored on device).")
+            self._signout_btn.setVisible(True)
+        elif configured:
+            self._st_title.setText(f"Credentials Saved on {self._device.name} (Not Signed In)")
+            self._st_sub.setText("Push this PC's active Google Drive login below to sign the remote device in.")
+            self._signout_btn.setVisible(False)
+        else:
+            self._st_title.setText(f"Google Drive Not Configured on {self._device.name}")
+            self._st_sub.setText("Push this PC's login or credentials.json below to set it up remotely.")
+            self._signout_btn.setVisible(False)
+
+        self._syncing_chk = True
+        self._auto_chk.setChecked(auto_up)
+        self._auto_chk.setEnabled(True)
+        self._syncing_chk = False
+
+    def _on_push_local_login(self):
+        if self._busy:
+            return
+        bundle = self._win.gdrive.export_auth_bundle()
+        if not bundle.get("client_id") and not bundle.get("token"):
+            QMessageBox.warning(
+                self,
+                "Not Configured Locally",
+                "Sign in to Google Drive on this PC first (Menu > Google Drive Sync), or send a credentials.json file.",
+            )
+            return
+
+        self._set_busy(True)
+
+        def worker():
+            try:
+                RemoteAgentClient(self._device).configure_gdrive(
+                    client_id=bundle.get("client_id", ""),
+                    client_secret=bundle.get("client_secret", ""),
+                    auto_upload=self._auto_chk.isChecked(),
+                    token=bundle.get("token"),
+                )
+                msg = (
+                    f"Sent Google Drive login to {self._device.name}"
+                    if bundle.get("token")
+                    else f"Sent Google Drive credentials to {self._device.name}"
+                )
+                self._action_done.emit(msg, None)
+            except Exception as exc:
+                self._action_done.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_push_json(self):
+        if self._busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Google OAuth credentials.json", "", "JSON Files (*.json);;All Files (*)"
+        )
+        if not path:
+            return
+        try:
+            cid, csec = parse_credentials_json(path)
+        except DriveError as exc:
+            QMessageBox.critical(self, "Invalid Credentials File", str(exc))
+            return
+
+        self._set_busy(True)
+
+        def worker():
+            try:
+                RemoteAgentClient(self._device).configure_gdrive(
+                    client_id=cid,
+                    client_secret=csec,
+                )
+                self._action_done.emit(f"Sent credentials.json to {self._device.name}", None)
+            except Exception as exc:
+                self._action_done.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_auto_toggled(self, checked: bool):
+        if self._syncing_chk or self._busy:
+            return
+
+        def worker():
+            try:
+                RemoteAgentClient(self._device).configure_gdrive(auto_upload=checked)
+                self._action_done.emit(
+                    f"Updated auto-upload setting on {self._device.name}",
+                    None,
+                )
+            except Exception as exc:
+                self._action_done.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_signout(self):
+        if self._busy:
+            return
+        ans = QMessageBox.question(
+            self,
+            f"Disconnect Google Drive on {self._device.name}?",
+            "Remove the saved Google Drive login token from the remote device?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._set_busy(True)
+
+        def worker():
+            try:
+                RemoteAgentClient(self._device).signout_gdrive()
+                self._action_done.emit(f"Disconnected Google Drive on {self._device.name}", None)
+            except Exception as exc:
+                self._action_done.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_action_done(self, msg: str, err: Exception | None):
+        self._set_busy(False)
+        if err:
+            QMessageBox.critical(self, "Remote Google Drive Error", str(err))
+            self._refresh_status()
+            return
+        self._win.toast(msg)
+        self._refresh_status()
+
+
 class RemoteBackupsDialog(QDialog):
     _listed = Signal(object, object)
     _created = Signal(object, object)
     _restored = Signal(object, object)
+    _downloaded = Signal(str, object)
 
     def __init__(self, window, remote_game: Game):
         super().__init__(window)
@@ -2220,10 +2660,11 @@ class RemoteBackupsDialog(QDialog):
         self._busy = False
 
         self.setWindowTitle(f"Remote Backups ({self._device.name}) - {remote_game.name}")
-        self.resize(690, 560)
+        self.resize(700, 560)
         self._listed.connect(self._on_listed)
         self._created.connect(self._on_created)
         self._restored.connect(self._on_restored)
+        self._downloaded.connect(self._on_downloaded)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -2330,11 +2771,50 @@ class RemoteBackupsDialog(QDialog):
             col.addWidget(sl)
             row.addLayout(col, 1)
 
+            dl = QPushButton("Save to PC...")
+            dl.setToolTip("Download this backup .zip to any local folder on this PC")
+            dl.clicked.connect(lambda _c=False, r=rec: self._download_to_pc(r))
+            row.addWidget(dl)
+
             rst = QPushButton("Restore")
             rst.setProperty("primary", True)
             rst.clicked.connect(lambda _c=False, r=rec: self._confirm_restore(r))
             row.addWidget(rst)
             self._list_box.addWidget(rf)
+
+    def _download_to_pc(self, rec: dict):
+        if self._busy:
+            return
+        dest_dir = QFileDialog.getExistingDirectory(self, f"Save {rec.get('id', 'backup')} to Local Folder")
+        if not dest_dir:
+            return
+        self._win.toast(f"Downloading backup from {self._device.name}...")
+
+        def worker():
+            try:
+                out_path = RemoteAgentClient(self._device).download_backup_to_dir(
+                    self._game.kind, self._game.appid, rec["id"], dest_dir
+                )
+                self._downloaded.emit(out_path, None)
+            except Exception as exc:
+                self._downloaded.emit("", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_downloaded(self, out_path: str, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Download Failed", str(err))
+            return
+        self._win.toast(f"Saved backup to {pretty_path(out_path)}")
+        box = QMessageBox(self)
+        box.setWindowTitle("Download Complete")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"Backup saved to:\n{pretty_path(out_path)}")
+        op = box.addButton("Open Folder", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Done", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == op:
+            self._win.open_folder(os.path.dirname(out_path), out_path)
 
     def _create_backup(self):
         if self._busy:

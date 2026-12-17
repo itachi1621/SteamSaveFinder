@@ -11,6 +11,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QLinearGradient,
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -269,6 +270,7 @@ class MainWindow(QMainWindow):
     _update_found = Signal(object, bool)
     _remote_games_loaded = Signal(object)
     _remote_art_ready = Signal(str, str, str)
+    _remote_zip_done = Signal(str, object)
 
     def __init__(self, app_icon: QIcon):
         super().__init__()
@@ -313,6 +315,7 @@ class MainWindow(QMainWindow):
         self._update_found.connect(self._on_update_found)
         self._remote_games_loaded.connect(self._on_remote_games_loaded)
         self._remote_art_ready.connect(self._on_remote_art_ready)
+        self._remote_zip_done.connect(self._on_remote_zip_done)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -635,9 +638,13 @@ class MainWindow(QMainWindow):
 
     def _on_update_found(self, info: UpdateInfo, auto_pulled: bool):
         if auto_pulled:
-            self.toast(f"Auto-pulled update ({info.latest_version}). Restart app to apply.")
+            self.toast("Update downloaded! Restart Steam Save Finder to apply it.")
             return
-        self.toast(f"Update available ({info.latest_version}) - open Menu > Check for Updates")
+        top = info.highlights[0] if info.highlights else ""
+        if top:
+            self.toast(f"Update ready: {top} (Menu > Check for Updates)")
+        else:
+            self.toast(f"Update available ({info.latest_version}) - open Menu > Check for Updates")
 
     def update_manifest(self, force: bool = False):
         if self._updating_manifest:
@@ -1045,6 +1052,11 @@ class MainWindow(QMainWindow):
             push_btn = QPushButton("Push from This PC")
             push_btn.clicked.connect(lambda _c=False, g=game: self._sync_from_remote_game(g, direction=0))
             act.addWidget(push_btn)
+
+            dl_zip = QPushButton("Download Saves (.zip)")
+            dl_zip.setToolTip("Download this remote game's saves to any local folder on this PC")
+            dl_zip.clicked.connect(lambda _c=False, g=game: self._download_remote_saves_zip(g))
+            act.addWidget(dl_zip)
 
             cp_id = QPushButton(f"Copy ID ({game.appid})")
             cp_id.clicked.connect(lambda _c=False, v=str(game.appid): self.copy_text(v, f"Copied App ID {v}"))
@@ -1464,6 +1476,42 @@ class MainWindow(QMainWindow):
     def _open_remote_backups_dialog(self, remote_game: Game):
         RemoteBackupsDialog(self, remote_game).exec()
 
+    def _download_remote_saves_zip(self, remote_game: Game):
+        if not remote_game.remote_device:
+            return
+        dest_dir = QFileDialog.getExistingDirectory(
+            self, f"Save {remote_game.name} saves (.zip) to Local Folder"
+        )
+        if not dest_dir:
+            return
+        self.toast(f"Downloading {remote_game.name} saves from {remote_game.remote_device.name}...")
+
+        def worker():
+            try:
+                out_path = RemoteAgentClient(remote_game.remote_device).pull_zip_to_dir(
+                    remote_game.kind, remote_game.appid, dest_dir
+                )
+                self._remote_zip_done.emit(out_path, None)
+            except Exception as exc:
+                self._remote_zip_done.emit("", exc)
+
+        self._pool.submit(worker)
+
+    def _on_remote_zip_done(self, out_path: str, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, "Download Failed", str(err))
+            return
+        self.toast(f"Saved remote saves to {pretty_path(out_path)}")
+        box = QMessageBox(self)
+        box.setWindowTitle("Download Complete")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"Remote saves downloaded to:\n{pretty_path(out_path)}")
+        op = box.addButton("Open Folder", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Done", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == op:
+            self.open_folder(os.path.dirname(out_path), out_path)
+
     def _sync_from_remote_game(self, remote_game: Game, direction: int = 1):
         local_candidates = [g for g in self._all_games if not g.is_tool]
         local_match = next(
@@ -1533,6 +1581,7 @@ class MainWindow(QMainWindow):
             scanner=self.scanner,
             manifest=self.manifest,
             backups=self.backups,
+            gdrive=self.gdrive,
         )
         self.local_agent.start()
 

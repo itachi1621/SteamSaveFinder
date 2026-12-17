@@ -31,10 +31,41 @@ class UpdateInfo:
     latest_version: str
     summary: str = ""
     commits: list[str] = field(default_factory=list)
+    highlights: list[str] = field(default_factory=list)
     branch: str = ""
     download_url: str = ""
     sha256_url: str = ""
     release_url: str = ""
+
+
+def summarize_changes(commits: list[str], release_notes: str = "") -> list[str]:
+    """Turn raw git commit lines or release notes into clean, user-friendly highlights."""
+    items: list[str] = []
+    if release_notes:
+        for line in release_notes.splitlines():
+            clean = line.strip().lstrip("-*• ").strip()
+            if not clean or clean.startswith("#"):
+                continue
+            items.append(clean)
+        if items:
+            return items[:8]
+
+    skip_re = re.compile(r"^(bump version|merge |wip\b|fixup!|squash!)", re.IGNORECASE)
+    seen = set()
+    for raw in commits:
+        # Strip leading short commit hash (e.g. "f41c993 add ...")
+        msg = re.sub(r"^[0-9a-f]{7,12}\s+", "", raw.strip()).strip()
+        if not msg or skip_re.match(msg):
+            continue
+        # Capitalize cleanly for display
+        nice = msg[0].upper() + msg[1:]
+        key = nice.lower()
+        if key not in seen:
+            seen.add(key)
+            items.append(nice)
+    if not items and commits:
+        items.append("General improvements and bug fixes")
+    return items[:8]
 
 
 def _repo_root() -> str:
@@ -107,15 +138,17 @@ def check_for_updates() -> UpdateInfo:
         rem_label = f"origin/{branch} ({rem_sha})" if rc_r == 0 else f"origin/{branch}"
 
         if behind > 0:
-            _, log_out, _ = _run_git(repo, "log", "--oneline", "-n", "10", f"HEAD..origin/{branch}")
+            _, log_out, _ = _run_git(repo, "log", "--oneline", "-n", "12", f"HEAD..origin/{branch}")
             commits = [line for line in log_out.splitlines() if line.strip()]
+            highlights = summarize_changes(commits)
             return UpdateInfo(
                 available=True,
                 mode="git",
                 current_version=cur_label,
                 latest_version=rem_label,
-                summary=f"{behind} new commit{'s' if behind != 1 else ''} available on {branch}.",
+                summary="A new version of Steam Save Finder is ready to install.",
                 commits=commits,
+                highlights=highlights,
                 branch=branch,
                 release_url=f"https://github.com/{REPO_SLUG}/commits/{branch}",
             )
@@ -151,14 +184,19 @@ def check_for_updates() -> UpdateInfo:
         elif name.lower() == "steamsavefinder.exe.sha256":
             sha_url = url
 
+    rel_notes = str(rel.get("body") or "")
+    highlights = summarize_changes([], rel_notes) if is_newer else []
     return UpdateInfo(
         available=is_newer,
         mode="release",
         current_version=f"v{VERSION}",
         latest_version=tag,
         summary=(
-            f"Release {tag} is available." if is_newer else f"You are running the latest release (v{VERSION})."
+            f"Steam Save Finder {tag} is ready to download."
+            if is_newer
+            else f"You are running the latest version (v{VERSION})."
         ),
+        highlights=highlights,
         download_url=exe_url,
         sha256_url=sha_url,
         release_url=str(rel.get("html_url") or f"https://github.com/{REPO_SLUG}/releases"),
@@ -241,5 +279,8 @@ def apply_windows_exe_update(info: UpdateInfo) -> str:
 
 
 def restart_app() -> None:
-    """Relaunch the current Python application cleanly."""
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    """Spawn a fresh detached instance so the current GUI event loop can exit cleanly without freezing."""
+    kwargs = {"start_new_session": True} if sys.platform != "win32" else {
+        "creationflags": getattr(subprocess, "DETACHED_PROCESS", 0)
+    }
+    subprocess.Popen([sys.executable, *sys.argv], **kwargs)
