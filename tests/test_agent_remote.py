@@ -9,6 +9,7 @@ import unittest
 from steam_save_finder.agent import AgentServer
 from steam_save_finder.backup import BackupManager
 from steam_save_finder.config import Config
+from steam_save_finder.gdrive import GoogleDriveClient
 from steam_save_finder.manifest import Manifest
 from steam_save_finder.remote import RemoteAgentClient, RemoteDevice, RemoteError, match_remote_games
 from steam_save_finder.steam import Game, SteamScanner
@@ -59,6 +60,8 @@ class AgentRemoteTests(unittest.TestCase):
         self.remote_backups = BackupManager(os.path.join(self.root, "remote_backups"))
         self.local_backups = BackupManager(os.path.join(self.root, "local_backups"))
         self.cfg = Config()
+        self.cfg.save = lambda: None  # keep tests isolated from user's real config.json
+        self.test_gdrive = GoogleDriveClient("", "", token_file=os.path.join(self.root, "test_gdrive_token.json"))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -73,6 +76,7 @@ class AgentRemoteTests(unittest.TestCase):
             scanner=self.scanner,
             manifest=self.manifest,
             backups=self.remote_backups,
+            gdrive=self.test_gdrive,
             enable_discovery=False,
         )
         agent.start()
@@ -110,6 +114,32 @@ class AgentRemoteTests(unittest.TestCase):
             bk = client.create_backup("steam", 123456, note="test remote")
             self.assertEqual(bk["total_files"], 1)
             self.assertEqual(len(client.list_backups("steam", 123456)), 1)
+
+            # Download remote backup .zip to arbitrary local folder (even without local game)
+            dl_dir = os.path.join(self.root, "any_local_folder")
+            os.makedirs(dl_dir, exist_ok=True)
+            saved_bk = client.download_backup_to_dir("steam", 123456, bk["id"], dl_dir)
+            self.assertTrue(os.path.isfile(saved_bk))
+
+            # Download live remote saves as .zip to arbitrary local folder
+            saved_live = client.pull_zip_to_dir("steam", 123456, "Test Game", dl_dir)
+            self.assertTrue(os.path.isfile(saved_live))
+
+            # Push Google Drive credentials + token remotely to headless agent
+            st0 = client.get_gdrive_status()
+            self.assertFalse(st0["signed_in"])
+            st1 = client.configure_gdrive(
+                "deck-cid.apps.googleusercontent.com",
+                "deck-sec",
+                auto_upload=True,
+                token={"access_token": "tok-1", "refresh_token": "ref-1", "expires_at": 9999999999, "user_email": "deck@example.com"},
+            )
+            self.assertTrue(st1["configured"])
+            self.assertTrue(st1["signed_in"])
+            self.assertEqual(st1["user_email"], "deck@example.com")
+            self.assertTrue(st1["auto_upload"])
+            client.signout_gdrive()
+            self.assertFalse(client.get_gdrive_status()["signed_in"])
 
             # Pull saves from Deck -> local PC (with safety backup of PC save)
             pull_res = client.pull_to_folder(
@@ -153,6 +183,7 @@ class AgentRemoteTests(unittest.TestCase):
             scanner=self.scanner,
             manifest=self.manifest,
             backups=self.remote_backups,
+            gdrive=self.test_gdrive,
             enable_discovery=False,
         )
         agent.start()

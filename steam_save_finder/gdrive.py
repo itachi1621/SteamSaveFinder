@@ -155,6 +155,27 @@ class GoogleDriveClient:
                 pass
             raise
 
+    def export_auth_bundle(self) -> dict:
+        """Return credentials and current OAuth token dict for transferring to a remote device."""
+        with self._lock:
+            return {
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "token": dict(self._token) if self._token else {},
+            }
+
+    def import_auth_bundle(self, client_id: str, client_secret: str = "", token: dict | None = None) -> None:
+        """Store pushed OAuth credentials (and optional token) securely on this device."""
+        with self._lock:
+            if client_id is not None:
+                self.client_id = client_id.strip()
+            if client_secret is not None:
+                self.client_secret = client_secret.strip()
+            self._folder_id = ""
+            if isinstance(token, dict) and token:
+                self._token = dict(token)
+                self._save_token()
+
     def sign_out(self) -> None:
         with self._lock:
             self._token = {}
@@ -424,19 +445,19 @@ class GoogleDriveClient:
         records.sort(key=lambda r: r.created_at, reverse=True)
         return records
 
-    def download_backup(self, cloud_rec: CloudBackupRecord, backups: BackupManager, game: Game) -> BackupRecord:
-        """Download a cloud backup zip into the local backup directory and verify it."""
-        target_dir = backups._game_backup_dir(game)
-        os.makedirs(target_dir, exist_ok=True)
+    def download_to_dir(self, cloud_rec: CloudBackupRecord, dest_dir: str) -> str:
+        """Download a cloud backup zip into any local directory (even if the game is not installed)."""
+        if not dest_dir or not os.path.isdir(dest_dir):
+            raise DriveError(f"Destination folder does not exist: {dest_dir}")
         dest_name = os.path.basename(cloud_rec.name) or f"cloud_{cloud_rec.file_id}.zip"
         if not dest_name.lower().endswith(".zip"):
             dest_name += ".zip"
-        dest_path = os.path.join(target_dir, dest_name)
+        dest_path = os.path.join(dest_dir, dest_name)
 
         url = f"{DRIVE_FILES_URL}/{urllib.parse.quote(cloud_rec.file_id)}?alt=media"
         req = urllib.request.Request(url, headers=self._auth_headers())
 
-        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp_dl_", suffix=".zip")
+        fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".tmp_dl_", suffix=".zip")
         try:
             with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
                 while True:
@@ -457,7 +478,13 @@ class GoogleDriveClient:
             if isinstance(exc, DriveError):
                 raise
             raise DriveError(f"Failed to download backup from Google Drive: {exc}") from exc
+        return dest_path
 
+    def download_backup(self, cloud_rec: CloudBackupRecord, backups: BackupManager, game: Game) -> BackupRecord:
+        """Download a cloud backup zip into the local backup directory and verify it."""
+        target_dir = backups._game_backup_dir(game)
+        os.makedirs(target_dir, exist_ok=True)
+        dest_path = self.download_to_dir(cloud_rec, target_dir)
         local_rec = backups.read_backup(dest_path)
         if not local_rec:
             raise SaveOperationError("Downloaded file is not a valid Steam Save Finder backup archive.")

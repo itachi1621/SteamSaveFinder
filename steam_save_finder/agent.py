@@ -25,6 +25,7 @@ import zipfile
 from . import VERSION
 from .backup import BackupManager, SaveOperationError, _apply_staged_directory, _validate_zip_member
 from .config import CONFIG_DIR, Config
+from .gdrive import DriveError, GoogleDriveClient
 from .manifest import Manifest
 from .saves import SaveLocation, SaveResolver
 from .steam import Game, SteamScanner
@@ -137,6 +138,7 @@ class AgentServer:
         scanner: SteamScanner | None = None,
         manifest: Manifest | None = None,
         backups: BackupManager | None = None,
+        gdrive: GoogleDriveClient | None = None,
         enable_discovery: bool = True,
     ):
         self.config = config or Config.load()
@@ -167,6 +169,7 @@ class AgentServer:
             self.scanner.scan()
         self.resolver = SaveResolver(self.scanner, self.manifest)
         self.backups = backups or BackupManager(self.config.effective_backup_dir)
+        self.gdrive = gdrive or GoogleDriveClient(self.config.gdrive_client_id, self.config.gdrive_client_secret)
 
         self._lock = threading.Lock()
         self._httpd: http.server.ThreadingHTTPServer | None = None
@@ -305,7 +308,68 @@ class AgentServer:
                     self._send_json(200, {"games": games})
                     return
 
+                if path == "/api/gdrive/status":
+                    self._send_json(200, {
+                        "configured": agent.gdrive.is_configured,
+                        "signed_in": agent.gdrive.is_signed_in,
+                        "user_email": agent.gdrive.user_email,
+                        "auto_upload": agent.config.gdrive_auto_upload,
+                    })
+                    return
+
+                if path == "/api/backups":
+                    recs = agent.backups.list_backups(None)
+                    self._send_json(200, {
+                        "backups": [
+                            {
+                                "id": r.id,
+                                "game_uid": r.game_uid,
+                                "game_name": r.game_name,
+                                "game_kind": r.game_kind,
+                                "appid": r.appid,
+                                "created_at": r.created_at,
+                                "note": r.note,
+                                "auto_safety": r.auto_safety,
+                                "total_files": r.total_files,
+                                "total_size": r.total_size,
+                                "archive_size": r.archive_size,
+                            }
+                            for r in recs
+                        ]
+                    })
+                    return
+
                 parts = [p for p in path.split("/") if p]
+                # /api/games/<kind>/<appid>/backups/<backup_id>/download
+                if (
+                    len(parts) == 7
+                    and parts[0] == "api"
+                    and parts[1] == "games"
+                    and parts[4] == "backups"
+                    and parts[6] == "download"
+                ):
+                    kind, appid_s, bid = parts[2], parts[3], urllib.parse.unquote(parts[5])
+                    if not appid_s.isdigit():
+                        self._send_json(400, {"error": "Invalid appid"})
+                        return
+                    game = agent.find_game(kind, int(appid_s))
+                    recs = agent.backups.list_backups(game) if game else agent.backups.list_backups(None)
+                    rec = next((r for r in recs if r.id == bid), None)
+                    if not rec or not os.path.isfile(rec.archive_path):
+                        self._send_json(404, {"error": "Backup archive not found"})
+                        return
+                    try:
+                        size = os.path.getsize(rec.archive_path)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("Content-Disposition", f'attachment; filename="{rec.id}"')
+                        self.end_headers()
+                        with open(rec.archive_path, "rb") as fh:
+                            shutil.copyfileobj(fh, self.wfile)
+                    except OSError:
+                        self._send_json(500, {"error": "Could not read backup archive"})
+                    return
                 # /api/games/<kind>/<appid>/art/<slot>
                 if len(parts) == 6 and parts[0] == "api" and parts[1] == "games" and parts[4] == "art":
                     kind, appid_s, slot = parts[2], parts[3], parts[5]
@@ -462,6 +526,40 @@ class AgentServer:
                     self._send_json(200, {"count": count})
                     return
 
+                if path == "/api/gdrive/config":
+                    body = self._read_json()
+                    cid = str(body.get("client_id") or "").strip()
+                    csec = str(body.get("client_secret") or "").strip()
+                    tok = body.get("token") if isinstance(body.get("token"), dict) else None
+                    if not cid and not tok:
+                        self._send_json(400, {"error": "Provide client_id or an OAuth token bundle."})
+                        return
+                    with agent._lock:
+                        if cid:
+                            agent.config.gdrive_client_id = cid
+                            agent.config.gdrive_client_secret = csec
+                        if "auto_upload" in body:
+                            agent.config.gdrive_auto_upload = bool(body.get("auto_upload"))
+                        agent.config.save()
+                        agent.gdrive.import_auth_bundle(
+                            agent.config.gdrive_client_id,
+                            agent.config.gdrive_client_secret,
+                            tok,
+                        )
+                    self._send_json(200, {
+                        "configured": agent.gdrive.is_configured,
+                        "signed_in": agent.gdrive.is_signed_in,
+                        "user_email": agent.gdrive.user_email,
+                        "auto_upload": agent.config.gdrive_auto_upload,
+                    })
+                    return
+
+                if path == "/api/gdrive/signout":
+                    with agent._lock:
+                        agent.gdrive.sign_out()
+                    self._send_json(200, {"signed_in": False})
+                    return
+
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 5 and parts[0] == "api" and parts[1] == "games":
                     kind, appid_s, action = parts[2], parts[3], parts[4]
@@ -485,11 +583,22 @@ class AgentServer:
                         except SaveOperationError as exc:
                             self._send_json(400, {"error": str(exc)})
                             return
+                        cloud_uploaded = False
+                        cloud_error = ""
+                        want_cloud = bool(body.get("upload_to_drive")) or agent.config.gdrive_auto_upload
+                        if want_cloud and agent.gdrive.is_signed_in:
+                            try:
+                                agent.gdrive.upload_backup(rec)
+                                cloud_uploaded = True
+                            except DriveError as exc:
+                                cloud_error = str(exc)
                         self._send_json(200, {
                             "id": rec.id,
                             "total_files": rec.total_files,
                             "total_size": rec.total_size,
                             "archive_size": rec.archive_size,
+                            "cloud_uploaded": cloud_uploaded,
+                            "cloud_error": cloud_error,
                         })
                         return
 

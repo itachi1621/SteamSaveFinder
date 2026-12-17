@@ -862,12 +862,15 @@ class MainWindow(Adw.ApplicationWindow):
         self._pool.submit(worker)
 
     def _notify_auto_pulled(self, info: UpdateInfo):
-        self.toast(f"Auto-pulled update ({info.latest_version}). Restart app to apply.")
+        self.toast("Update downloaded in the background. Restart Steam Save Finder to apply.")
         return False
 
     def _notify_update_available(self, info: UpdateInfo):
-        toast = Adw.Toast(title=f"Update available ({info.latest_version})", timeout=8)
-        toast.set_button_label("Update")
+        lead = info.highlights[0] if info.highlights else "A new version is ready"
+        if len(lead) > 52:
+            lead = lead[:49] + "..."
+        toast = Adw.Toast(title=f"Update available: {lead}", timeout=8)
+        toast.set_button_label("What's New")
         toast.connect("button-clicked", lambda *_: self._open_update_dialog(info))
         self._toast_overlay.add_toast(toast)
         return False
@@ -1319,6 +1322,12 @@ class MainWindow(Adw.ApplicationWindow):
             push_btn.add_css_class("pill")
             push_btn.connect("clicked", lambda _b, g=game: self._sync_from_remote_game(g, direction=0))
             actions.append(push_btn)
+
+            dl_zip_btn = self._icon_label_button("folder-download-symbolic", "Download Saves (.zip)")
+            dl_zip_btn.add_css_class("pill")
+            dl_zip_btn.set_tooltip_text("Download this remote game's saves to any local PC folder (no local install needed)")
+            dl_zip_btn.connect("clicked", lambda _b, g=game: self._download_remote_saves_zip(g))
+            actions.append(dl_zip_btn)
 
             copy_id_btn = self._icon_label_button("edit-copy-symbolic", f"Copy ID ({game.appid})")
             copy_id_btn.add_css_class("pill")
@@ -1866,6 +1875,48 @@ class MainWindow(Adw.ApplicationWindow):
     def _open_remote_backups_dialog(self, remote_game: Game):
         dlg = RemoteBackupsDialog(self, remote_game)
         dlg.present(self)
+
+    def _download_remote_saves_zip(self, remote_game: Game):
+        dlg = Gtk.FileDialog(title=f"Download {remote_game.name} Saves to Folder")
+        dlg.select_folder(self, None, lambda d, res, g=remote_game: self._on_remote_zip_dir(d, res, g))
+
+    def _on_remote_zip_dir(self, dlg, result, remote_game: Game):
+        try:
+            gfile = dlg.select_folder_finish(result)
+        except GLib.Error:
+            return
+        if not gfile or not gfile.get_path():
+            return
+        dest_dir = gfile.get_path()
+        self.toast(f"Downloading saves for {remote_game.name} from {remote_game.remote_device.name}...")
+
+        def worker():
+            try:
+                saved = RemoteAgentClient(remote_game.remote_device).pull_zip_to_dir(
+                    remote_game.kind, remote_game.appid, remote_game.name, dest_dir
+                )
+                GLib.idle_add(self._on_remote_zip_done, saved, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_zip_done, "", exc)
+
+        self._pool.submit(worker)
+
+    def _on_remote_zip_done(self, saved: str, err: Exception | None):
+        if err:
+            show_error_dialog(self, "Download Failed", str(err))
+            return False
+        self.toast(f"Saved {os.path.basename(saved)}")
+        done = Adw.AlertDialog(heading="Remote Saves Downloaded", body=f"Saved archive to:\n{pretty_path(saved)}")
+        done.add_response("open", "Open Folder")
+        done.add_response("ok", "Done")
+        done.set_response_appearance("open", Adw.ResponseAppearance.SUGGESTED)
+        done.set_default_response("ok")
+        done.connect(
+            "response",
+            lambda _d, r: self.open_folder(os.path.dirname(saved), saved) if r == "open" else None,
+        )
+        done.present(self)
+        return False
 
     def _sync_from_remote_game(self, remote_game: Game, direction: int = 1):
         """Find the matching local game on this PC and open DeviceSyncDialog pre-configured."""
