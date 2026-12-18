@@ -990,6 +990,18 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
         acct_group.add(self._auto_sw)
         page.add(acct_group)
 
+        # All Cloud Backups Manager (shown right under account status so it's immediately visible)
+        self._all_cloud_group = Adw.PreferencesGroup(
+            title="Backed Up Saves on Google Drive",
+            description="View, download to any local folder, push to a remote device, or delete any backup on Google Drive.",
+        )
+        ref_cloud_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh all Google Drive backups")
+        ref_cloud_btn.add_css_class("flat")
+        ref_cloud_btn.set_valign(Gtk.Align.CENTER)
+        ref_cloud_btn.connect("clicked", lambda *_: self._refresh_all_cloud())
+        self._all_cloud_group.set_header_suffix(ref_cloud_btn)
+        page.add(self._all_cloud_group)
+
         # OAuth credentials group
         cred_group = Adw.PreferencesGroup(
             title="Google OAuth Desktop Credentials",
@@ -1033,18 +1045,6 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
         cred_group.add(guide)
         page.add(cred_group)
 
-        # All Cloud Backups Manager (works even for games not installed on this PC)
-        self._all_cloud_group = Adw.PreferencesGroup(
-            title="Backed Up Saves on Google Drive",
-            description="View, download to any local folder, or delete any backup stored on your Google Drive.",
-        )
-        ref_cloud_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh all Google Drive backups")
-        ref_cloud_btn.add_css_class("flat")
-        ref_cloud_btn.set_valign(Gtk.Align.CENTER)
-        ref_cloud_btn.connect("clicked", lambda *_: self._refresh_all_cloud())
-        self._all_cloud_group.set_header_suffix(ref_cloud_btn)
-        page.add(self._all_cloud_group)
-
         self._refresh_status()
         self._refresh_all_cloud()
 
@@ -1078,6 +1078,7 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
         self._win.config.save()
         self._win.gdrive.configure(cid, csec)
         self._refresh_status()
+        self._refresh_all_cloud()
         self._win.toast("Saved Google Drive credentials")
 
     def _on_import_json(self, _btn):
@@ -1705,6 +1706,15 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
                 btn.connect("clicked", lambda _b, d=dev: self._connect_device(d))
                 row.add_suffix(btn)
             else:
+                push_zip_btn = Gtk.Button(
+                    icon_name="network-transmit-symbolic",
+                    tooltip_text=f"Push a local backup .zip file from this PC to {dev.name}",
+                )
+                push_zip_btn.add_css_class("flat")
+                push_zip_btn.set_valign(Gtk.Align.CENTER)
+                push_zip_btn.connect("clicked", lambda _b, d=dev: self._pick_zip_for_device(d))
+                row.add_suffix(push_zip_btn)
+
                 upd_btn = Gtk.Button(
                     icon_name="software-update-available-symbolic",
                     tooltip_text=f"Check for and install updates on {dev.name}",
@@ -1817,6 +1827,25 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
     def _open_remote_gdrive(self, dev: RemoteDevice):
         dlg = RemoteGDriveDialog(self._win, dev)
         dlg.present(self)
+
+    def _pick_zip_for_device(self, dev: RemoteDevice):
+        dlg = Gtk.FileDialog(title=f"Choose a Backup .zip to Push to {dev.name}")
+        dlg.open(self._win, None, lambda d, res, target=dev: self._on_zip_picked_for_device(d, res, target))
+
+    def _on_zip_picked_for_device(self, dlg, result, dev: RemoteDevice):
+        try:
+            gfile = dlg.open_finish(result)
+        except GLib.Error:
+            return
+        if not gfile or not gfile.get_path():
+            return
+        path = gfile.get_path()
+        PushBackupToDeviceDialog(
+            self._win,
+            backup_label=os.path.basename(path),
+            archive_path=path,
+            initial_device=dev,
+        ).present(self)
 
     def _check_remote_update(self, dev: RemoteDevice):
         self._win.toast(f"Checking for updates on {dev.name}...")
@@ -2290,6 +2319,16 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
         self._create_btn.connect("clicked", lambda *_: self._create_backup())
         act_row.add_suffix(self._create_btn)
         create_group.add(act_row)
+
+        push_zip_row = Adw.ActionRow(
+            title=f"Push a Local Backup (.zip) to {self._device.name}",
+            subtitle="Send any backup archive you downloaded on this PC directly to this remote game",
+        )
+        push_zip_btn = Gtk.Button(label="Choose .zip...")
+        push_zip_btn.set_valign(Gtk.Align.CENTER)
+        push_zip_btn.connect("clicked", lambda *_: self._pick_zip_to_push())
+        push_zip_row.add_suffix(push_zip_btn)
+        create_group.add(push_zip_row)
         page.add(create_group)
 
         self._list_group = Adw.PreferencesGroup(
@@ -2360,6 +2399,23 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
             ]
             row = Adw.ActionRow(title=_escape(" - ".join(t_parts)), subtitle=_escape(" · ".join(s_parts)))
             row.set_subtitle_lines(0)
+
+            xfer_btn = Gtk.Button(
+                icon_name="network-transmit-symbolic",
+                tooltip_text="Push this remote backup to another device (e.g. Steam Deck or remote PC)",
+            )
+            xfer_btn.add_css_class("flat")
+            xfer_btn.set_valign(Gtk.Align.CENTER)
+            xfer_btn.connect(
+                "clicked",
+                lambda _b, r=rec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.get("note") or r.get("id") or "Remote backup",
+                    remote_source=(self._device, self._game.kind, self._game.appid, r["id"]),
+                    game_hint=self._game,
+                ).present(self),
+            )
+            row.add_suffix(xfer_btn)
 
             dl_pc = Gtk.Button(icon_name="document-save-as-symbolic", tooltip_text="Download backup .zip to a local PC folder")
             dl_pc.add_css_class("flat")
@@ -2500,6 +2556,26 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
         )
         done.present(self)
         return False
+
+    def _pick_zip_to_push(self):
+        dlg = Gtk.FileDialog(title=f"Choose a Backup .zip to Push to {self._device.name}")
+        dlg.open(self._win, None, self._on_zip_picked)
+
+    def _on_zip_picked(self, dlg, result):
+        try:
+            gfile = dlg.open_finish(result)
+        except GLib.Error:
+            return
+        if not gfile or not gfile.get_path():
+            return
+        path = gfile.get_path()
+        PushBackupToDeviceDialog(
+            self._win,
+            backup_label=os.path.basename(path),
+            archive_path=path,
+            game_hint=self._game,
+            initial_device=self._device,
+        ).present(self)
 
 
 # ----------------------------------------------- Remote Google Drive Setup
@@ -2700,7 +2776,7 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
 
 
 class PushBackupToDeviceDialog(Adw.PreferencesDialog):
-    """Push a local or Google Drive backup .zip directly onto a Steam Deck or remote PC."""
+    """Push a local, Google Drive, or remote device backup .zip onto a Steam Deck or remote PC."""
 
     def __init__(
         self,
@@ -2708,18 +2784,22 @@ class PushBackupToDeviceDialog(Adw.PreferencesDialog):
         backup_label: str,
         archive_path: str = "",
         cloud_record: CloudBackupRecord | None = None,
+        remote_source: tuple[RemoteDevice, str, int, str] | None = None,
         game_hint: Game | None = None,
         hint_name: str = "",
         hint_appid: int = 0,
+        initial_device: RemoteDevice | None = None,
     ):
         super().__init__()
         self._win = window
         self._backup_label = backup_label
         self._archive_path = archive_path
         self._cloud_record = cloud_record
+        self._remote_source = remote_source
         self._game_hint = game_hint
         self._hint_name = hint_name or (game_hint.name if game_hint else "")
         self._hint_appid = hint_appid or (game_hint.appid if game_hint else 0)
+        self._initial_device = initial_device
         self._busy = False
         self._devices: list[RemoteDevice] = []
         self._remote_games: list[tuple[dict, str]] = []
@@ -2733,7 +2813,12 @@ class PushBackupToDeviceDialog(Adw.PreferencesDialog):
         self.add(page)
 
         src_group = Adw.PreferencesGroup(title="Backup to Push")
-        src_kind = "Google Drive cloud backup" if cloud_record else "Local backup archive"
+        if cloud_record:
+            src_kind = "Google Drive cloud backup"
+        elif remote_source:
+            src_kind = f"Backup from {remote_source[0].name}"
+        else:
+            src_kind = "Local backup archive"
         src_row = Adw.ActionRow(
             title=_escape(backup_label),
             subtitle=_escape(
@@ -2812,7 +2897,14 @@ class PushBackupToDeviceDialog(Adw.PreferencesDialog):
             self._dev_row.set_model(Gtk.StringList.new(["No paired devices - click Manage Devices"]))
         else:
             self._dev_row.set_model(Gtk.StringList.new([f"{d.name} ({d.host}:{d.port})" for d in self._devices]))
-            self._dev_row.set_selected(0)
+            sel_idx = 0
+            if self._initial_device:
+                want_key = self._initial_device.device_id or f"{self._initial_device.host}:{self._initial_device.port}"
+                for i, d in enumerate(self._devices):
+                    if (d.device_id or f"{d.host}:{d.port}") == want_key:
+                        sel_idx = i
+                        break
+            self._dev_row.set_selected(sel_idx)
         self._load_remote_games()
 
     def _current_device(self) -> RemoteDevice | None:
@@ -2942,6 +3034,12 @@ class PushBackupToDeviceDialog(Adw.PreferencesDialog):
                 if not zip_path and self._cloud_record:
                     tmp_dl_dir = tempfile.mkdtemp(prefix="ssf_cloud_push_")
                     zip_path = self._win.gdrive.download_to_dir(self._cloud_record, tmp_dl_dir)
+                elif not zip_path and self._remote_source:
+                    src_dev, src_kind, src_appid, src_bk_id = self._remote_source
+                    tmp_dl_dir = tempfile.mkdtemp(prefix="ssf_remote_push_")
+                    zip_path = RemoteAgentClient(src_dev).download_backup_to_dir(
+                        src_kind, src_appid, src_bk_id, tmp_dl_dir
+                    )
                 res = RemoteAgentClient(dev).push_backup_archive(
                     zip_path,
                     rg["kind"],
