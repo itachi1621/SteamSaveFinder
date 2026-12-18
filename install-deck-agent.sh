@@ -46,10 +46,16 @@ done
 if [[ "$DO_UPDATE" -eq 1 ]]; then
   echo "Updating Steam Save Finder in $ROOT..."
   git -C "$ROOT" fetch origin
+  TARGET_BRANCH="${BRANCH:-$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)}"
   if [[ -n "$BRANCH" ]]; then
-    git -C "$ROOT" checkout "$BRANCH"
+    if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+      git -C "$ROOT" checkout "$BRANCH"
+    else
+      git -C "$ROOT" checkout -b "$BRANCH" "origin/$BRANCH"
+    fi
   fi
-  git -C "$ROOT" pull --ff-only
+  git -C "$ROOT" branch --set-upstream-to="origin/$TARGET_BRANCH" "$TARGET_BRANCH" 2>/dev/null || true
+  git -C "$ROOT" pull --ff-only origin "$TARGET_BRANCH"
   if systemctl --user is-active --quiet steam-save-finder-agent.service 2>/dev/null; then
     systemctl --user restart steam-save-finder-agent.service
     echo "Updated and restarted steam-save-finder-agent.service!"
