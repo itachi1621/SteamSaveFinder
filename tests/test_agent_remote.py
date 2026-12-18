@@ -154,6 +154,11 @@ class AgentRemoteTests(unittest.TestCase):
             )
             self.assertEqual(push_bk_res["files_copied"], 1)
 
+            # Remote update check endpoint responds cleanly
+            upd = client.check_remote_update()
+            self.assertIn("available", upd)
+            self.assertIn("current_version", upd)
+
             # Pull saves from Deck -> local PC (with safety backup of PC save)
             pull_res = client.pull_to_folder(
                 "steam",

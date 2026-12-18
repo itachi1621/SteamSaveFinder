@@ -29,6 +29,7 @@ from .gdrive import DriveError, GoogleDriveClient
 from .manifest import Manifest
 from .saves import SaveLocation, SaveResolver
 from .steam import Game, SteamScanner
+from .updater import UpdateError, apply_git_update, check_for_updates, restart_app
 
 DEFAULT_AGENT_PORT = 8765
 DISCOVERY_PORT = 48765
@@ -140,6 +141,7 @@ class AgentServer:
         backups: BackupManager | None = None,
         gdrive: GoogleDriveClient | None = None,
         enable_discovery: bool = True,
+        headless: bool = False,
     ):
         self.config = config or Config.load()
         self.host = host
@@ -147,6 +149,7 @@ class AgentServer:
         self.require_pin = require_pin
         self.device_name = (device_name or self.config.agent_name or _default_device_name()).strip()
         self.enable_discovery = enable_discovery
+        self.headless = headless
 
         self._state = self._load_state()
         self.device_id: str = self._state["device_id"]
@@ -314,6 +317,24 @@ class AgentServer:
                         "signed_in": agent.gdrive.is_signed_in,
                         "user_email": agent.gdrive.user_email,
                         "auto_upload": agent.config.gdrive_auto_upload,
+                    })
+                    return
+
+                if path == "/api/update/check":
+                    try:
+                        info = check_for_updates()
+                    except UpdateError as exc:
+                        self._send_json(500, {"error": str(exc)})
+                        return
+                    self._send_json(200, {
+                        "available": info.available,
+                        "mode": info.mode,
+                        "current_version": info.current_version,
+                        "latest_version": info.latest_version,
+                        "branch": info.branch,
+                        "summary": info.summary,
+                        "highlights": info.highlights,
+                        "headless": agent.headless,
                     })
                     return
 
@@ -562,6 +583,52 @@ class AgentServer:
                     self._send_json(200, {"signed_in": False})
                     return
 
+                if path == "/api/update/apply":
+                    try:
+                        info = check_for_updates()
+                    except UpdateError as exc:
+                        self._send_json(500, {"error": str(exc)})
+                        return
+                    if not info.available:
+                        self._send_json(200, {
+                            "updated": False,
+                            "restarting": False,
+                            "message": f"Already up to date ({info.current_version}).",
+                        })
+                        return
+                    if info.mode != "git":
+                        self._send_json(400, {
+                            "error": "Remote auto-update requires a git checkout on the remote device.",
+                        })
+                        return
+                    try:
+                        msg = apply_git_update(info)
+                    except UpdateError as exc:
+                        self._send_json(500, {"error": str(exc)})
+                        return
+
+                    will_restart = bool(agent.headless)
+                    self._send_json(200, {
+                        "updated": True,
+                        "restarting": will_restart,
+                        "message": msg,
+                    })
+                    if will_restart:
+                        def _delayed_restart():
+                            time.sleep(0.5)
+                            try:
+                                agent.stop()
+                            except Exception:
+                                pass
+                            if os.environ.get("INVOCATION_ID"):
+                                # Under systemd (Restart=on-failure), a non-zero exit triggers a clean restart.
+                                os._exit(42)
+                            restart_app()
+                            os._exit(0)
+
+                        threading.Thread(target=_delayed_restart, daemon=True).start()
+                    return
+
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 5 and parts[0] == "api" and parts[1] == "games":
                     kind, appid_s, action = parts[2], parts[3], parts[4]
@@ -783,7 +850,24 @@ def run_agent_cli(argv: list[str] | None = None) -> int:
     pin_group = parser.add_mutually_exclusive_group()
     pin_group.add_argument("--no-pin", action="store_true", help="Allow LAN connections without a pairing PIN")
     pin_group.add_argument("--pin", default="", help="Require a specific pairing PIN (or 'auto' for a random 6-digit PIN)")
+    parser.add_argument("--update", action="store_true", help="Check for and apply git updates, then exit")
     args = parser.parse_args(argv)
+
+    if args.update:
+        try:
+            info = check_for_updates()
+            if not info.available:
+                print(f"Already up to date ({info.current_version}).")
+                return 0
+            if info.mode != "git":
+                print(f"Update available ({info.latest_version}), but this install is not a git repo.")
+                return 1
+            msg = apply_git_update(info)
+            print(msg)
+            return 0
+        except UpdateError as exc:
+            print(f"Update failed: {exc}", file=sys.stderr)
+            return 1
 
     cfg = Config.load()
     port = args.port or cfg.agent_port or DEFAULT_AGENT_PORT
@@ -803,6 +887,7 @@ def run_agent_cli(argv: list[str] | None = None) -> int:
         pin=pin,
         device_name=args.name or cfg.agent_name,
         config=cfg,
+        headless=True,
     )
     server.start()
     ip = _local_ip_hint()

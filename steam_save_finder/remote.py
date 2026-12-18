@@ -230,6 +230,26 @@ class RemoteAgentClient:
         except RemoteError as exc:
             raise self._gdrive_404_hint(exc) from exc
 
+    def _update_404_hint(self, exc: RemoteError) -> RemoteError:
+        if "HTTP 404" in str(exc):
+            return RemoteError(
+                f"The agent on {self.device.name} is an older version without remote self-update yet. "
+                f"Run './install-deck-agent.sh --update' on {self.device.name} once, and all future updates will be 1-click from here."
+            )
+        return exc
+
+    def check_remote_update(self) -> dict:
+        try:
+            return self._req_json("GET", "/api/update/check", timeout=20)
+        except RemoteError as exc:
+            raise self._update_404_hint(exc) from exc
+
+    def apply_remote_update(self) -> dict:
+        try:
+            return self._req_json("POST", "/api/update/apply", {}, timeout=60)
+        except RemoteError as exc:
+            raise self._update_404_hint(exc) from exc
+
     def download_backup_to_dir(self, kind: str, appid: int, backup_id: str, dest_dir: str) -> str:
         """Download a remote backup .zip straight into any local directory (even if game is not installed)."""
         if not dest_dir or not os.path.isdir(dest_dir):

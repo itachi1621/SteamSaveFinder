@@ -12,6 +12,8 @@ SERVICE_FILE="$SERVICE_DIR/steam-save-finder-agent.service"
 PORT="8765"
 PIN_FLAG="--no-pin"
 NAME=""
+DO_UPDATE=0
+BRANCH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,6 +25,10 @@ while [[ $# -gt 0 ]]; do
       PIN_FLAG="--no-pin"; shift 1 ;;
     --name)
       NAME="$2"; shift 2 ;;
+    --update)
+      DO_UPDATE=1; shift 1 ;;
+    --branch)
+      BRANCH="$2"; shift 2 ;;
     --uninstall)
       systemctl --user disable --now steam-save-finder-agent.service 2>/dev/null || true
       rm -f "$SERVICE_FILE"
@@ -30,12 +36,28 @@ while [[ $# -gt 0 ]]; do
       echo "Removed steam-save-finder-agent.service."
       exit 0 ;;
     -h|--help)
-      echo "Usage: $0 [--no-pin | --pin 123456 | --pin auto] [--port 8765] [--name 'Steam Deck'] [--uninstall]"
+      echo "Usage: $0 [--no-pin | --pin 123456 | --pin auto] [--port 8765] [--name 'Steam Deck'] [--update [--branch main|testing]] [--uninstall]"
       exit 0 ;;
     *)
       echo "Unknown option: $1"; exit 1 ;;
   esac
 done
+
+if [[ "$DO_UPDATE" -eq 1 ]]; then
+  echo "Updating Steam Save Finder in $ROOT..."
+  git -C "$ROOT" fetch origin
+  if [[ -n "$BRANCH" ]]; then
+    git -C "$ROOT" checkout "$BRANCH"
+  fi
+  git -C "$ROOT" pull --ff-only
+  if systemctl --user is-active --quiet steam-save-finder-agent.service 2>/dev/null; then
+    systemctl --user restart steam-save-finder-agent.service
+    echo "Updated and restarted steam-save-finder-agent.service!"
+  else
+    echo "Updated! Run $0 to install/start the background service if needed."
+  fi
+  exit 0
+fi
 
 chmod +x "$ROOT/steam-save-finder"
 mkdir -p "$SERVICE_DIR"
@@ -54,7 +76,7 @@ After=network-online.target
 Type=simple
 ExecStart=$EXEC_CMD
 Restart=on-failure
-RestartSec=5
+RestartSec=3
 
 [Install]
 WantedBy=default.target
@@ -67,4 +89,5 @@ echo "Steam Save Finder agent installed and running!"
 echo "  Service: $SERVICE_FILE"
 echo "  Port:    $PORT"
 echo "  Logs:    journalctl --user -u steam-save-finder-agent -f"
+echo "  Update:  $0 --update"
 echo "  Remove:  $0 --uninstall"

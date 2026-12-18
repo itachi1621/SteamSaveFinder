@@ -1770,6 +1770,8 @@ class RemoteDevicesDialog(QDialog):
     _scan_done = Signal(object)
     _probe_done = Signal(object, object)
     _pair_done = Signal(object, object)
+    _upd_checked = Signal(object, object, object)
+    _upd_applied = Signal(object, object, object)
 
     def __init__(self, window):
         super().__init__(window)
@@ -1781,6 +1783,8 @@ class RemoteDevicesDialog(QDialog):
         self._scan_done.connect(self._on_scan_done)
         self._probe_done.connect(self._after_probe)
         self._pair_done.connect(self._on_paired)
+        self._upd_checked.connect(self._on_remote_update_checked)
+        self._upd_applied.connect(self._on_remote_update_applied)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -1973,6 +1977,10 @@ class RemoteDevicesDialog(QDialog):
                 row.addWidget(btn)
             else:
                 row.addWidget(_badge("Ready", "success"))
+                upd_btn = QPushButton("Update")
+                upd_btn.setToolTip(f"Check for and install updates on {dev.name}")
+                upd_btn.clicked.connect(lambda _c=False, d=dev: self._check_remote_update(d))
+                row.addWidget(upd_btn)
                 gd_btn = QPushButton("Google Drive")
                 gd_btn.setToolTip(f"Configure Google Drive credentials on {dev.name}")
                 gd_btn.clicked.connect(lambda _c=False, d=dev: RemoteGDriveDialog(self._win, d).exec())
@@ -2047,6 +2055,73 @@ class RemoteDevicesDialog(QDialog):
         self._win.remove_remote_device(dev)
         self._render_devices()
         self._win.toast(f"Removed {dev.name}")
+
+    def _check_remote_update(self, dev: RemoteDevice):
+        self._win.toast(f"Checking for updates on {dev.name}...")
+
+        def worker():
+            try:
+                info = RemoteAgentClient(dev).check_remote_update()
+                self._upd_checked.emit(dev, info, None)
+            except Exception as exc:
+                self._upd_checked.emit(dev, None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_update_checked(self, dev: RemoteDevice, info: dict | None, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, f"Could Not Check Updates on {dev.name}", str(err))
+            return
+        if not info.get("available"):
+            ver = info.get("current_version") or "latest"
+            branch = info.get("branch") or ""
+            QMessageBox.information(
+                self,
+                "Remote Agent Up to Date",
+                f"{dev.name} is already up to date ({ver}" + (f" on {branch}" if branch else "") + ").",
+            )
+            return
+
+        highlights = info.get("highlights") or []
+        lines = [
+            f"A new version is available for {dev.name} ({info.get('current_version')} -> {info.get('latest_version')}).",
+        ]
+        if highlights:
+            lines.append("\nWhat's new:\n• " + "\n• ".join(highlights[:6]))
+        if info.get("headless"):
+            lines.append("\nThe agent will pull the update and restart itself automatically.")
+
+        ans = QMessageBox.question(
+            self,
+            f"Update {dev.name}?",
+            "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._apply_remote_update(dev)
+
+    def _apply_remote_update(self, dev: RemoteDevice):
+        self._win.toast(f"Updating {dev.name}...")
+
+        def worker():
+            try:
+                res = RemoteAgentClient(dev).apply_remote_update()
+                self._upd_applied.emit(dev, res, None)
+            except Exception as exc:
+                self._upd_applied.emit(dev, None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_update_applied(self, dev: RemoteDevice, res: dict | None, err: Exception | None):
+        if err:
+            QMessageBox.critical(self, f"Remote Update Failed on {dev.name}", str(err))
+            return
+        msg = res.get("message") or f"Updated {dev.name}."
+        if res.get("restarting"):
+            msg += f"\n\n{dev.name}'s agent is restarting automatically (usually takes ~3-5 seconds)."
+        self._win.toast(f"Updated {dev.name}")
+        QMessageBox.information(self, f"Updated {dev.name}", msg)
 
 
 # ------------------------------------------------------- Direct Device Sync
