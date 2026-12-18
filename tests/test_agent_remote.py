@@ -138,8 +138,21 @@ class AgentRemoteTests(unittest.TestCase):
             self.assertTrue(st1["signed_in"])
             self.assertEqual(st1["user_email"], "deck@example.com")
             self.assertTrue(st1["auto_upload"])
+            st2 = client.configure_gdrive(auto_upload=False)
+            self.assertFalse(st2["auto_upload"])
             client.signout_gdrive()
             self.assertFalse(client.get_gdrive_status()["signed_in"])
+
+            # Push a saved backup .zip archive back onto the remote device
+            push_bk_res = client.push_backup_archive(
+                saved_bk,
+                "steam",
+                123456,
+                remote_path=self.remote_save,
+                clean_replace=False,
+                safety_backup=False,
+            )
+            self.assertEqual(push_bk_res["files_copied"], 1)
 
             # Pull saves from Deck -> local PC (with safety backup of PC save)
             pull_res = client.pull_to_folder(

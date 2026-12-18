@@ -189,27 +189,46 @@ class RemoteAgentClient:
             timeout=120,
         )
 
+    def _gdrive_404_hint(self, exc: RemoteError) -> RemoteError:
+        if "HTTP 404" in str(exc):
+            return RemoteError(
+                f"The agent running on {self.device.name} is an older version that does not support "
+                f"remote Google Drive setup yet. Update Steam Save Finder on {self.device.name} "
+                f"(switch to the testing branch or pull latest) and restart the agent."
+            )
+        return exc
+
     def get_gdrive_status(self) -> dict:
-        return self._req_json("GET", "/api/gdrive/status", timeout=10)
+        try:
+            return self._req_json("GET", "/api/gdrive/status", timeout=10)
+        except RemoteError as exc:
+            raise self._gdrive_404_hint(exc) from exc
 
     def configure_gdrive(
         self,
-        client_id: str,
+        client_id: str = "",
         client_secret: str = "",
-        auto_upload: bool = False,
+        auto_upload: bool | None = None,
         token: dict | None = None,
     ) -> dict:
-        payload: dict = {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "auto_upload": auto_upload,
-        }
+        payload: dict = {}
+        if client_id:
+            payload["client_id"] = client_id
+            payload["client_secret"] = client_secret
+        if auto_upload is not None:
+            payload["auto_upload"] = bool(auto_upload)
         if token:
             payload["token"] = token
-        return self._req_json("POST", "/api/gdrive/config", payload, timeout=15)
+        try:
+            return self._req_json("POST", "/api/gdrive/config", payload, timeout=15)
+        except RemoteError as exc:
+            raise self._gdrive_404_hint(exc) from exc
 
     def signout_gdrive(self) -> dict:
-        return self._req_json("POST", "/api/gdrive/signout", {}, timeout=10)
+        try:
+            return self._req_json("POST", "/api/gdrive/signout", {}, timeout=10)
+        except RemoteError as exc:
+            raise self._gdrive_404_hint(exc) from exc
 
     def download_backup_to_dir(self, kind: str, appid: int, backup_id: str, dest_dir: str) -> str:
         """Download a remote backup .zip straight into any local directory (even if game is not installed)."""
@@ -374,6 +393,68 @@ class RemoteAgentClient:
                 os.unlink(tmp_zip)
             except OSError:
                 pass
+
+    def push_backup_archive(
+        self,
+        archive_path: str,
+        remote_kind: str,
+        remote_appid: int,
+        remote_path: str = "",
+        location_index: int = 0,
+        clean_replace: bool = False,
+        safety_backup: bool = True,
+    ) -> dict:
+        """Extract a saved backup .zip (local or downloaded from Drive) and push it to a remote device."""
+        if not archive_path or not os.path.isfile(archive_path):
+            raise RemoteError(f"Backup archive not found: {archive_path}")
+
+        tmp_dir = tempfile.mkdtemp(prefix="ssf_push_bk_")
+        try:
+            prefix = f"loc_{location_index}/"
+            extracted = 0
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise RemoteError(f"Backup archive is corrupted ({bad}).")
+                names = zf.namelist()
+                has_loc = any(n.startswith(prefix) and not n.endswith("/") for n in names)
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    name = info.filename.replace("\\", "/")
+                    if has_loc:
+                        if not name.startswith(prefix):
+                            continue
+                        rel = name[len(prefix):]
+                    else:
+                        if name == "manifest.json":
+                            continue
+                        rel = name
+                    norm = os.path.normpath(rel).lstrip("/\\")
+                    if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
+                        continue
+                    dest = os.path.realpath(os.path.join(tmp_dir, norm))
+                    root_real = os.path.realpath(tmp_dir)
+                    if dest != root_real and not dest.startswith(root_real + os.sep):
+                        continue
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    extracted += 1
+
+            if extracted == 0:
+                raise RemoteError("Backup archive does not contain any save files to push.")
+
+            return self.push_folder(
+                tmp_dir,
+                remote_kind,
+                remote_appid,
+                remote_path=remote_path,
+                clean_replace=clean_replace,
+                safety_backup=safety_backup,
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def pull_to_folder(
         self,

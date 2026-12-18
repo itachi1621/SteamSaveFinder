@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 
 import gi
 
@@ -209,6 +211,23 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
                 up_btn.set_valign(Gtk.Align.CENTER)
                 up_btn.connect("clicked", lambda _b, r=rec: self._upload_to_drive(r))
                 row.add_suffix(up_btn)
+
+            push_btn = Gtk.Button(
+                icon_name="network-transmit-symbolic",
+                tooltip_text="Push this backup to a Steam Deck or remote PC",
+            )
+            push_btn.add_css_class("flat")
+            push_btn.set_valign(Gtk.Align.CENTER)
+            push_btn.connect(
+                "clicked",
+                lambda _b, r=rec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.note or r.id,
+                    archive_path=r.archive_path,
+                    game_hint=self._game,
+                ).present(self),
+            )
+            row.add_suffix(push_btn)
 
             open_btn = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Show archive in file manager")
             open_btn.add_css_class("flat")
@@ -469,6 +488,23 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
             rst_btn.set_valign(Gtk.Align.CENTER)
             rst_btn.connect("clicked", lambda _b, r=crec: self._download_cloud(r, then_restore=True))
             row.add_suffix(rst_btn)
+
+            push_btn = Gtk.Button(
+                icon_name="network-transmit-symbolic",
+                tooltip_text="Push this cloud backup to a Steam Deck or remote PC",
+            )
+            push_btn.add_css_class("flat")
+            push_btn.set_valign(Gtk.Align.CENTER)
+            push_btn.connect(
+                "clicked",
+                lambda _b, r=crec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.note or r.name,
+                    cloud_record=r,
+                    game_hint=self._game,
+                ).present(self),
+            )
+            row.add_suffix(push_btn)
 
             dl_btn = Gtk.Button(icon_name="document-save-symbolic", tooltip_text="Download to local backups")
             dl_btn.add_css_class("flat")
@@ -1171,6 +1207,24 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
 
             row = Adw.ActionRow(title=_escape(title), subtitle=_escape(" · ".join(sub_parts)))
             row.set_subtitle_lines(0)
+
+            push_btn = Gtk.Button(
+                icon_name="network-transmit-symbolic",
+                tooltip_text="Push this cloud backup to a Steam Deck or remote PC",
+            )
+            push_btn.add_css_class("flat")
+            push_btn.set_valign(Gtk.Align.CENTER)
+            push_btn.connect(
+                "clicked",
+                lambda _b, r=crec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.note or r.name,
+                    cloud_record=r,
+                    hint_name=r.game_name or r.name,
+                    hint_appid=r.appid,
+                ).present(self),
+            )
+            row.add_suffix(push_btn)
 
             dl_btn = Gtk.Button(label="Download to Folder...")
             dl_btn.set_valign(Gtk.Align.CENTER)
@@ -2560,3 +2614,289 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
                 GLib.idle_add(self._on_status, None, exc)
 
         self._win._pool.submit(worker)
+
+
+# ------------------------------------------- Push Backup Archive to Device
+
+
+class PushBackupToDeviceDialog(Adw.PreferencesDialog):
+    """Push a local or Google Drive backup .zip directly onto a Steam Deck or remote PC."""
+
+    def __init__(
+        self,
+        window,
+        backup_label: str,
+        archive_path: str = "",
+        cloud_record: CloudBackupRecord | None = None,
+        game_hint: Game | None = None,
+        hint_name: str = "",
+        hint_appid: int = 0,
+    ):
+        super().__init__()
+        self._win = window
+        self._backup_label = backup_label
+        self._archive_path = archive_path
+        self._cloud_record = cloud_record
+        self._game_hint = game_hint
+        self._hint_name = hint_name or (game_hint.name if game_hint else "")
+        self._hint_appid = hint_appid or (game_hint.appid if game_hint else 0)
+        self._busy = False
+        self._devices: list[RemoteDevice] = []
+        self._remote_games: list[tuple[dict, str]] = []
+        self._remote_locs: list[dict] = []
+
+        self.set_title("Push Backup to Remote Device")
+        self.set_content_width(660)
+        self.set_content_height(560)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        src_group = Adw.PreferencesGroup(title="Backup to Push")
+        src_kind = "Google Drive cloud backup" if cloud_record else "Local backup archive"
+        src_row = Adw.ActionRow(
+            title=_escape(backup_label),
+            subtitle=_escape(
+                f"{src_kind}" + (f" · {self._hint_name}" if self._hint_name else "")
+            ),
+        )
+        src_row.set_subtitle_lines(0)
+        src_group.add(src_row)
+        page.add(src_group)
+
+        dev_group = Adw.PreferencesGroup(title="1. Target Device")
+        mgr_btn = Gtk.Button(label="Manage Devices...")
+        mgr_btn.connect("clicked", lambda *_: self._open_devices())
+        dev_group.set_header_suffix(mgr_btn)
+
+        self._dev_row = Adw.ComboRow(title="Remote Device")
+        self._dev_row.connect("notify::selected", lambda *_: self._load_remote_games())
+        dev_group.add(self._dev_row)
+        page.add(dev_group)
+
+        game_group = Adw.PreferencesGroup(title="2. Target Game & Save Folder")
+        self._rgame_row = Adw.ComboRow(title="Remote Game")
+        self._rgame_row.connect("notify::selected", lambda *_: self._load_remote_saves())
+        game_group.add(self._rgame_row)
+
+        self._rloc_row = Adw.ComboRow(title="Remote Save Folder")
+        self._rloc_row.connect("notify::selected", lambda *_: self._update_path_preview())
+        game_group.add(self._rloc_row)
+
+        self._path_row = Adw.ActionRow(title="Destination Path", subtitle="Select a remote game above")
+        self._path_row.set_subtitle_lines(0)
+        game_group.add(self._path_row)
+        page.add(game_group)
+
+        opt_group = Adw.PreferencesGroup(title="3. Safety Options")
+        self._safety_sw = Adw.SwitchRow(
+            title="Auto-backup target saves first",
+            subtitle="Takes a safety snapshot on the remote device before writing files",
+        )
+        self._safety_sw.set_active(True)
+        opt_group.add(self._safety_sw)
+
+        self._clean_sw = Adw.SwitchRow(
+            title="Clean replace destination folder",
+            subtitle="Off = merge and overwrite; On = remove extra files in the remote save folder",
+        )
+        self._clean_sw.set_active(False)
+        opt_group.add(self._clean_sw)
+
+        act_row = Adw.ActionRow(
+            title="Ready to push",
+            subtitle="Extracts the save files from this backup and sends them to the remote device.",
+        )
+        self._spinner = Gtk.Spinner()
+        self._spinner.set_valign(Gtk.Align.CENTER)
+        self._spinner.set_visible(False)
+        act_row.add_suffix(self._spinner)
+
+        self._push_btn = Gtk.Button(label="Push Backup")
+        self._push_btn.add_css_class("suggested-action")
+        self._push_btn.set_valign(Gtk.Align.CENTER)
+        self._push_btn.connect("clicked", lambda *_: self._run_push())
+        act_row.add_suffix(self._push_btn)
+        opt_group.add(act_row)
+        page.add(opt_group)
+
+        self._reload_devices()
+
+    def _open_devices(self):
+        dlg = RemoteDevicesDialog(self._win, on_changed=self._reload_devices)
+        dlg.present(self)
+
+    def _reload_devices(self):
+        self._devices = self._win.get_saved_devices()
+        if not self._devices:
+            self._dev_row.set_model(Gtk.StringList.new(["No paired devices - click Manage Devices"]))
+        else:
+            self._dev_row.set_model(Gtk.StringList.new([f"{d.name} ({d.host}:{d.port})" for d in self._devices]))
+            self._dev_row.set_selected(0)
+        self._load_remote_games()
+
+    def _current_device(self) -> RemoteDevice | None:
+        idx = self._dev_row.get_selected()
+        return self._devices[idx] if 0 <= idx < len(self._devices) else None
+
+    def _load_remote_games(self):
+        dev = self._current_device()
+        self._remote_games = []
+        self._remote_locs = []
+        if not dev:
+            self._rgame_row.set_model(Gtk.StringList.new(["Connect a device first"]))
+            self._rloc_row.set_model(Gtk.StringList.new(["-"]))
+            self._update_path_preview()
+            return
+        self._rgame_row.set_model(Gtk.StringList.new([f"Loading games from {dev.name}..."]))
+
+        def worker():
+            try:
+                games = RemoteAgentClient(dev).list_games()
+                GLib.idle_add(self._on_remote_games, games, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_games, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_games(self, games: list[dict] | None, err: Exception | None):
+        if err:
+            self._rgame_row.set_model(Gtk.StringList.new([f"Error: {err}"]))
+            return False
+        raw = games or []
+        hint_game = self._game_hint or Game(
+            kind="steam",
+            appid=self._hint_appid,
+            name=self._hint_name or "Backup",
+        )
+        matched = match_remote_games(hint_game, raw, self._hint_appid) if (self._hint_name or self._hint_appid) else []
+        matched_uids = {rg["uid"] for rg, _r in matched}
+        choices: list[tuple[dict, str]] = [(rg, f"★ {rg['name']} (#{rg['appid']}) - {r}") for rg, r in matched]
+        for rg in sorted([g for g in raw if g["uid"] not in matched_uids], key=lambda x: x["name"].lower()):
+            choices.append((rg, f"{rg['name']} (#{rg['appid']})"))
+        self._remote_games = choices
+        if choices:
+            self._rgame_row.set_model(Gtk.StringList.new([lbl for _g, lbl in choices]))
+            self._rgame_row.set_selected(0)
+        else:
+            self._rgame_row.set_model(Gtk.StringList.new(["No games found on remote device"]))
+        self._load_remote_saves()
+        return False
+
+    def _current_remote_game(self) -> dict | None:
+        idx = self._rgame_row.get_selected()
+        return self._remote_games[idx][0] if 0 <= idx < len(self._remote_games) else None
+
+    def _load_remote_saves(self):
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        self._remote_locs = []
+        if not dev or not rg:
+            self._rloc_row.set_model(Gtk.StringList.new(["-"]))
+            self._update_path_preview()
+            return
+        self._rloc_row.set_model(Gtk.StringList.new(["Scanning remote save folders..."]))
+
+        def worker():
+            try:
+                data = RemoteAgentClient(dev).get_saves(rg["kind"], int(rg["appid"]))
+                GLib.idle_add(self._on_remote_saves, data, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_saves, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_saves(self, data: dict | None, err: Exception | None):
+        if err:
+            self._rloc_row.set_model(Gtk.StringList.new([f"Error: {err}"]))
+            return False
+        locs = [l for l in (data.get("locations") or []) if not l.get("is_config_only")] or (data.get("locations") or [])
+        self._remote_locs = locs
+        if locs:
+            labels = []
+            for l in locs:
+                short = os.path.basename(l["path"].rstrip("\\/")) or l["path"]
+                labels.append(f"{short} ({l.get('files', 0)} files)" if l.get("matched") else f"{short} (will create)")
+            self._rloc_row.set_model(Gtk.StringList.new(labels))
+            self._rloc_row.set_selected(0)
+        else:
+            self._rloc_row.set_model(Gtk.StringList.new(["No save folders detected on remote device"]))
+        self._update_path_preview()
+        return False
+
+    def _update_path_preview(self):
+        idx = self._rloc_row.get_selected()
+        if 0 <= idx < len(self._remote_locs):
+            rl = self._remote_locs[idx]
+            meta = (
+                f"{rl.get('files', 0):,} files · {format_bytes(rl.get('size', 0))}"
+                if rl.get("matched")
+                else "will be created on push"
+            )
+            self._path_row.set_subtitle(_escape(f"{rl['path']} ({meta})"))
+        else:
+            self._path_row.set_subtitle("No remote save folder selected")
+
+    def _run_push(self):
+        if self._busy:
+            return
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        idx = self._rloc_row.get_selected()
+        if not dev or not rg or idx >= len(self._remote_locs):
+            show_error_dialog(self, "Missing Selection", "Select a target device, remote game, and save folder.")
+            return
+        rl = self._remote_locs[idx]
+        clean = self._clean_sw.get_active()
+        safety = self._safety_sw.get_active()
+
+        self._busy = True
+        self._push_btn.set_sensitive(False)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+
+        def worker():
+            tmp_dl_dir = ""
+            try:
+                zip_path = self._archive_path
+                if not zip_path and self._cloud_record:
+                    tmp_dl_dir = tempfile.mkdtemp(prefix="ssf_cloud_push_")
+                    zip_path = self._win.gdrive.download_to_dir(self._cloud_record, tmp_dl_dir)
+                res = RemoteAgentClient(dev).push_backup_archive(
+                    zip_path,
+                    rg["kind"],
+                    int(rg["appid"]),
+                    remote_path=rl["path"],
+                    clean_replace=clean,
+                    safety_backup=safety,
+                )
+                GLib.idle_add(self._on_push_done, dev, rg, res, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_push_done, dev, rg, None, exc)
+            finally:
+                if tmp_dl_dir:
+                    shutil.rmtree(tmp_dl_dir, ignore_errors=True)
+
+        self._win._pool.submit(worker)
+
+    def _on_push_done(self, dev: RemoteDevice, rg: dict, res: dict | None, err: Exception | None):
+        self._busy = False
+        self._push_btn.set_sensitive(True)
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        if err:
+            show_error_dialog(self, "Push Backup Failed", str(err))
+            return False
+        msg = (
+            f"Pushed {res.get('files_copied', 0):,} file(s) ({format_bytes(res.get('bytes_copied', 0))}) "
+            f"to {rg['name']} on {dev.name}."
+        )
+        if res.get("safety_backup"):
+            msg += f"\nSafety backup on {dev.name}: {res['safety_backup']}"
+        self._win.toast(msg.splitlines()[0])
+        done = Adw.AlertDialog(heading="Backup Pushed to Device", body=msg)
+        done.add_response("ok", "Done")
+        done.set_default_response("ok")
+        done.connect("response", lambda *_: self.close())
+        done.present(self)
+        return False
