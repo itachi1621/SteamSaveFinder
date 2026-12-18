@@ -1586,12 +1586,16 @@ class GoogleDriveDialog(QDialog):
 class BulkCloudUploadDialog(QDialog):
     _scan_done = Signal(object)
     _step_done = Signal(int, int, str)
-    _all_done = Signal(int, int, object)
+    _all_done = Signal(int, int, object, bool)
 
     def __init__(self, window):
         super().__init__(window)
         self._win = window
         self._busy = False
+        self._paused = False
+        self._cancel_evt = threading.Event()
+        self._resume_evt = threading.Event()
+        self._resume_evt.set()
         self._items: list[tuple[Game, list[SaveLocation], QCheckBox, bool]] = []
 
         self.setWindowTitle("Bulk Upload Saves to Google Drive")
@@ -1665,9 +1669,18 @@ class BulkCloudUploadDialog(QDialog):
 
         foot = QHBoxLayout()
         foot.addStretch(1)
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        foot.addWidget(close_btn)
+        self._close_btn = QPushButton("Close")
+        self._close_btn.clicked.connect(self.accept)
+        foot.addWidget(self._close_btn)
+        self._pause_btn = QPushButton("Pause")
+        self._pause_btn.setVisible(False)
+        self._pause_btn.clicked.connect(self._toggle_pause)
+        foot.addWidget(self._pause_btn)
+        self._cancel_btn = QPushButton("Cancel")
+        self._cancel_btn.setProperty("danger", True)
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(lambda: self._cancel_upload())
+        foot.addWidget(self._cancel_btn)
         self._upload_btn = QPushButton("Upload Selected")
         self._upload_btn.setProperty("primary", True)
         self._upload_btn.setEnabled(False)
@@ -1769,7 +1782,16 @@ class BulkCloudUploadDialog(QDialog):
             return
         note = self._note_edit.text().strip() or "Bulk backup"
         self._busy = True
-        self._upload_btn.setEnabled(False)
+        self._paused = False
+        self._cancel_evt.clear()
+        self._resume_evt.set()
+        self._upload_btn.setVisible(False)
+        self._close_btn.setEnabled(False)
+        self._pause_btn.setText("Pause")
+        self._pause_btn.setEnabled(True)
+        self._pause_btn.setVisible(True)
+        self._cancel_btn.setEnabled(True)
+        self._cancel_btn.setVisible(True)
         for b in (self._btn_all, self._btn_new, self._btn_none):
             b.setEnabled(False)
         self._status_lbl.setVisible(True)
@@ -1779,37 +1801,94 @@ class BulkCloudUploadDialog(QDialog):
         def worker():
             ok_count = 0
             errors: list[str] = []
+            cancelled = False
             total = len(selected)
             for idx, (game, locs) in enumerate(selected, 1):
+                while not self._resume_evt.is_set():
+                    if self._cancel_evt.is_set():
+                        break
+                    self._step_done.emit(idx - 1, total, f"Paused ({idx - 1}/{total} uploaded)")
+                    self._resume_evt.wait(timeout=0.25)
+                if self._cancel_evt.is_set():
+                    cancelled = True
+                    break
                 self._step_done.emit(idx - 1, total, f"Backing up & uploading {game.name} ({idx}/{total})...")
                 try:
                     rec = self._win.backups.create_backup(game, locs, note=note)
+                    if self._cancel_evt.is_set():
+                        cancelled = True
+                        break
                     self._win.gdrive.upload_backup(rec)
                     ok_count += 1
                 except Exception as exc:
                     errors.append(f"{game.name}: {exc}")
                 self._step_done.emit(idx, total, f"Finished {game.name} ({idx}/{total})")
-            self._all_done.emit(ok_count, total, errors)
+            self._all_done.emit(ok_count, total, errors, cancelled)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_pause(self):
+        if not self._busy:
+            return
+        self._paused = not self._paused
+        if self._paused:
+            self._resume_evt.clear()
+            self._pause_btn.setText("Resume")
+            self._status_lbl.setText("Pausing after current game...")
+        else:
+            self._resume_evt.set()
+            self._pause_btn.setText("Pause")
+            self._status_lbl.setText("Resuming upload...")
+
+    def _cancel_upload(self, silent: bool = False):
+        if not self._busy:
+            return
+        self._cancel_evt.set()
+        self._resume_evt.set()
+        if not silent:
+            self._cancel_btn.setEnabled(False)
+            self._pause_btn.setEnabled(False)
+            self._status_lbl.setText("Cancelling after current game...")
+
+    def closeEvent(self, event):
+        self._cancel_upload(silent=True)
+        super().closeEvent(event)
 
     def _on_step(self, done: int, total: int, status: str):
         self._prog.setValue(int((done / max(total, 1)) * 100))
         self._status_lbl.setText(status)
 
-    def _on_upload_all_done(self, ok_count: int, total: int, errors: list[str]):
+    def _on_upload_all_done(self, ok_count: int, total: int, errors: list[str], cancelled: bool):
         self._busy = False
+        self._paused = False
+        self._pause_btn.setVisible(False)
+        self._cancel_btn.setVisible(False)
+        self._upload_btn.setVisible(True)
+        self._close_btn.setEnabled(True)
         for b in (self._btn_all, self._btn_new, self._btn_none):
             b.setEnabled(True)
         self._update_count()
-        self._status_lbl.setText(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
-        self._win.toast(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
 
-        body = f"Successfully backed up and uploaded {ok_count} of {total} selected game(s) to Google Drive."
+        if cancelled:
+            self._status_lbl.setText(f"Cancelled ({ok_count}/{total} uploaded)")
+            self._win.toast(f"Bulk upload cancelled ({ok_count}/{total} uploaded)")
+        else:
+            self._status_lbl.setText(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+            self._win.toast(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+
+        if not self.isVisible():
+            return
+
+        if cancelled:
+            body = f"Bulk upload cancelled. Uploaded {ok_count} of {total} selected game(s) before stopping."
+            title = "Bulk Upload Cancelled"
+        else:
+            body = f"Successfully backed up and uploaded {ok_count} of {total} selected game(s) to Google Drive."
+            title = "Bulk Upload Complete"
         if errors:
             body += "\n\nSkipped / Failed:\n• " + "\n• ".join(errors[:6])
-        QMessageBox.information(self, "Bulk Upload Complete", body)
-        if not errors:
+        QMessageBox.information(self, title, body)
+        if not errors and not cancelled:
             self.accept()
 
 
