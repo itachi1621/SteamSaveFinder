@@ -117,6 +117,109 @@ def _fetch_latest_release() -> dict:
         raise UpdateError(f"Could not reach GitHub: {exc.reason}") from exc
 
 
+def parse_changelog(text: str, max_items: int = 8) -> list[str]:
+    """Extract bullet highlights from the top section of a CHANGELOG.md file."""
+    if not text:
+        return []
+    in_section = False
+    items: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("## "):
+            if in_section:
+                break
+            in_section = True
+            continue
+        if in_section and (line.startswith("- ") or line.startswith("* ")):
+            item = line[2:].strip()
+            if item:
+                items.append(item)
+                if len(items) >= max_items:
+                    break
+    return items
+
+
+def _changelog_highlights(repo: str, branch: str) -> list[str]:
+    """Return user-friendly What's New bullets from origin/<branch>:CHANGELOG.md."""
+    rc, remote_md, _ = _run_git(repo, "show", f"origin/{branch}:CHANGELOG.md")
+    if rc != 0 or not remote_md:
+        return []
+    remote_items = parse_changelog(remote_md, max_items=10)
+    if not remote_items:
+        return []
+
+    local_path = os.path.join(repo, "CHANGELOG.md")
+    local_set: set[str] = set()
+    if os.path.isfile(local_path):
+        try:
+            with open(local_path, encoding="utf-8", errors="replace") as fh:
+                local_set = set(parse_changelog(fh.read(), max_items=30))
+        except OSError:
+            pass
+
+    new_items = [item for item in remote_items if item not in local_set]
+    return (new_items or remote_items)[:8]
+
+
+def available_channels(platform_name: str | None = None) -> list[tuple[str, str]]:
+    """Return OS-appropriate (branch_name, display_label) update channels."""
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    if plat.startswith("win"):
+        return [
+            ("windows", "Stable (windows)"),
+            ("windows-testing", "Testing (windows-testing)"),
+        ]
+    return [
+        ("main", "Stable (main)"),
+        ("testing", "Testing (testing)"),
+    ]
+
+
+def current_git_branch() -> str:
+    """Return the active git branch name, or empty string if not running from a git checkout."""
+    repo = _repo_root()
+    if not repo:
+        return ""
+    rc, branch, _ = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    return branch if rc == 0 and branch and branch != "HEAD" else ""
+
+
+def switch_git_branch(target_branch: str) -> str:
+    """Switch the local git checkout to another update channel (e.g. main <-> testing) cleanly."""
+    repo = _repo_root()
+    if not repo:
+        raise UpdateError("Channel switching is only available when running from a git checkout.")
+
+    target = (target_branch or "").strip()
+    if not target:
+        raise UpdateError("No target branch specified.")
+
+    rc, dirty, _ = _run_git(repo, "status", "--porcelain")
+    if rc == 0 and dirty:
+        raise UpdateError(
+            "You have uncommitted local changes in the repository. "
+            "Commit or stash them before switching update channels."
+        )
+
+    rc, _out, err = _run_git(repo, "fetch", "origin", target, timeout=30)
+    if rc != 0:
+        raise UpdateError(f"Could not fetch branch '{target}' from origin: {err}")
+
+    rc_ref, _, _ = _run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{target}")
+    if rc_ref == 0:
+        rc, out, err = _run_git(repo, "checkout", target)
+    else:
+        rc, out, err = _run_git(repo, "checkout", "-b", target, f"origin/{target}")
+    if rc != 0:
+        raise UpdateError(f"Could not switch to branch '{target}': {err or out}")
+
+    _run_git(repo, "branch", f"--set-upstream-to=origin/{target}", target)
+    rc, out, err = _run_git(repo, "pull", "--ff-only", "origin", target, timeout=45)
+    if rc != 0:
+        raise UpdateError(f"Switched to '{target}', but fast-forward pull failed: {err or out}")
+    return f"Switched to {target} and updated to the latest version."
+
+
 def check_for_updates() -> UpdateInfo:
     """Check whether a newer version is available via Git remote or GitHub Releases."""
     repo = _repo_root()
@@ -140,7 +243,7 @@ def check_for_updates() -> UpdateInfo:
         if behind > 0:
             _, log_out, _ = _run_git(repo, "log", "--oneline", "-n", "12", f"HEAD..origin/{branch}")
             commits = [line for line in log_out.splitlines() if line.strip()]
-            highlights = summarize_changes(commits)
+            highlights = _changelog_highlights(repo, branch) or summarize_changes(commits)
             return UpdateInfo(
                 available=True,
                 mode="git",
@@ -186,6 +289,17 @@ def check_for_updates() -> UpdateInfo:
 
     rel_notes = str(rel.get("body") or "")
     highlights = summarize_changes([], rel_notes) if is_newer else []
+    if is_newer and not highlights:
+        try:
+            cl_branch = "windows" if sys.platform == "win32" else "main"
+            cl_req = urllib.request.Request(
+                f"https://raw.githubusercontent.com/{REPO_SLUG}/{cl_branch}/CHANGELOG.md",
+                headers={"User-Agent": "SteamSaveFinder-Updater"},
+            )
+            with urllib.request.urlopen(cl_req, timeout=10) as resp:
+                highlights = parse_changelog(resp.read().decode("utf-8", errors="replace"))
+        except Exception:
+            pass
     return UpdateInfo(
         available=is_newer,
         mode="release",

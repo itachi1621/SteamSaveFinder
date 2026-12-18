@@ -28,7 +28,16 @@ from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
 from .remote import RemoteAgentClient, RemoteDevice, RemoteError, discover_lan_agents, match_remote_games
 from .saves import SOURCE_LABELS, SaveLocation, SaveReport
 from .steam import Game
-from .updater import UpdateError, UpdateInfo, apply_git_update, check_for_updates, restart_app
+from .updater import (
+    UpdateError,
+    UpdateInfo,
+    apply_git_update,
+    available_channels,
+    check_for_updates,
+    current_git_branch,
+    restart_app,
+    switch_git_branch,
+)
 
 
 def _escape(text: str) -> str:
@@ -1381,6 +1390,34 @@ class UpdateDialog(Adw.PreferencesDialog):
         prefs.add(pull_sw)
         page.add(prefs)
 
+        # OS-aware Update Channel switcher (main/testing on Linux, windows/windows-testing on Windows)
+        cur_branch = current_git_branch()
+        self._channels = available_channels()
+        if cur_branch:
+            ch_group = Adw.PreferencesGroup(
+                title="Update Channel",
+                description="Switch between Stable and Testing builds for your operating system.",
+            )
+            labels = [lbl for _b, lbl in self._channels]
+            branch_names = [b for b, _lbl in self._channels]
+            if cur_branch not in branch_names:
+                self._channels.append((cur_branch, f"Current ({cur_branch})"))
+                labels.append(f"Current ({cur_branch})")
+                branch_names.append(cur_branch)
+
+            self._channel_row = Adw.ComboRow(
+                title="Channel",
+                subtitle=_escape(f"Currently on branch: {cur_branch}"),
+                model=Gtk.StringList.new(labels),
+            )
+            self._channel_row.set_selected(branch_names.index(cur_branch))
+            self._switch_btn = Gtk.Button(label="Switch Channel")
+            self._switch_btn.set_valign(Gtk.Align.CENTER)
+            self._switch_btn.connect("clicked", lambda *_: self._on_switch_channel())
+            self._channel_row.add_suffix(self._switch_btn)
+            ch_group.add(self._channel_row)
+            page.add(ch_group)
+
         if initial_info is not None:
             self._render_info(initial_info)
         else:
@@ -1393,6 +1430,58 @@ class UpdateDialog(Adw.PreferencesDialog):
     def _on_toggle_pull(self, sw: Adw.SwitchRow, _pspec):
         self._win.config.auto_pull_updates = sw.get_active()
         self._win.config.save()
+
+    def _on_switch_channel(self):
+        if self._busy:
+            return
+        idx = self._channel_row.get_selected()
+        if not (0 <= idx < len(self._channels)):
+            return
+        target_branch, target_label = self._channels[idx]
+        if target_branch == current_git_branch():
+            self._win.toast(f"Already on {target_label}")
+            return
+
+        self._busy = True
+        self._switch_btn.set_sensitive(False)
+        self._check_btn.set_sensitive(False)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._status_row.set_title(f"Switching to {target_label}...")
+        self._status_row.set_subtitle("")
+
+        def worker():
+            try:
+                msg = switch_git_branch(target_branch)
+                GLib.idle_add(self._on_switch_done, target_branch, msg, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_switch_done, target_branch, "", exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_switch_done(self, target_branch: str, msg: str, err: Exception | None):
+        self._busy = False
+        self._switch_btn.set_sensitive(True)
+        self._check_btn.set_sensitive(True)
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        if err:
+            show_error_dialog(self, "Channel Switch Failed", str(err))
+            self._check_now()
+            return False
+
+        self._channel_row.set_subtitle(_escape(f"Currently on branch: {target_branch}"))
+        dlg = Adw.AlertDialog(
+            heading="Update Channel Switched",
+            body=f"{msg}\n\nRestart Steam Save Finder now to use the {target_branch} channel?",
+        )
+        dlg.add_response("later", "Later")
+        dlg.add_response("restart", "Restart Now")
+        dlg.set_response_appearance("restart", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("restart")
+        dlg.connect("response", lambda _d, r: self._restart_now() if r == "restart" else None)
+        dlg.present(self)
+        return False
 
     def _check_now(self):
         if self._busy:

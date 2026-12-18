@@ -115,6 +115,25 @@ class GDriveAndUpdaterTests(unittest.TestCase):
             self.assertEqual(info.mode, "git")
             self.assertEqual(len(info.commits), 2)
 
+    def test_parse_changelog_and_os_channels(self):
+        from steam_save_finder.updater import available_channels, parse_changelog
+
+        md = (
+            "# Changelog\n\n"
+            "## Unreleased\n"
+            "- First friendly feature\n"
+            "- Second friendly feature\n\n"
+            "## 1.2.1\n"
+            "- Older item\n"
+        )
+        items = parse_changelog(md)
+        self.assertEqual(items, ["First friendly feature", "Second friendly feature"])
+
+        linux_ch = [b for b, _ in available_channels("linux")]
+        win_ch = [b for b, _ in available_channels("win32")]
+        self.assertEqual(linux_ch, ["main", "testing"])
+        self.assertEqual(win_ch, ["windows", "windows-testing"])
+
 
 if __name__ == "__main__":
     unittest.main()
