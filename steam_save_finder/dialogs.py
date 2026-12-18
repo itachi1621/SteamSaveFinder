@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import threading
 
 import gi
 
@@ -1359,12 +1360,17 @@ class BulkCloudUploadDialog(Adw.PreferencesDialog):
         self._win = window
         self._on_done = on_done
         self._busy = False
+        self._paused = False
+        self._cancel_evt = threading.Event()
+        self._resume_evt = threading.Event()
+        self._resume_evt.set()
         self._items: list[tuple[Game, list[SaveLocation], Gtk.CheckButton, bool]] = []
         self._rows: list[Gtk.Widget] = []
 
         self.set_title("Bulk Upload Saves to Google Drive")
         self.set_content_width(680)
         self.set_content_height(620)
+        self.connect("closed", lambda *_: self._cancel_upload(silent=True))
 
         page = Adw.PreferencesPage()
         self.add(page)
@@ -1409,6 +1415,19 @@ class BulkCloudUploadDialog(Adw.PreferencesDialog):
         self._upload_btn.set_sensitive(False)
         self._upload_btn.connect("clicked", lambda *_: self._start_upload())
         act_row.add_suffix(self._upload_btn)
+
+        self._pause_btn = Gtk.Button(label="Pause")
+        self._pause_btn.set_valign(Gtk.Align.CENTER)
+        self._pause_btn.set_visible(False)
+        self._pause_btn.connect("clicked", lambda *_: self._toggle_pause())
+        act_row.add_suffix(self._pause_btn)
+
+        self._cancel_btn = Gtk.Button(label="Cancel")
+        self._cancel_btn.add_css_class("destructive-action")
+        self._cancel_btn.set_valign(Gtk.Align.CENTER)
+        self._cancel_btn.set_visible(False)
+        self._cancel_btn.connect("clicked", lambda *_: self._cancel_upload())
+        act_row.add_suffix(self._cancel_btn)
         ctrl_group.add(act_row)
 
         self._progress = Gtk.ProgressBar()
@@ -1522,7 +1541,15 @@ class BulkCloudUploadDialog(Adw.PreferencesDialog):
             return
         note = self._note_entry.get_text().strip() or "Bulk backup"
         self._busy = True
-        self._upload_btn.set_sensitive(False)
+        self._paused = False
+        self._cancel_evt.clear()
+        self._resume_evt.set()
+        self._upload_btn.set_visible(False)
+        self._pause_btn.set_label("Pause")
+        self._pause_btn.set_sensitive(True)
+        self._pause_btn.set_visible(True)
+        self._cancel_btn.set_sensitive(True)
+        self._cancel_btn.set_visible(True)
         for b in (self._btn_all, self._btn_new, self._btn_none):
             b.set_sensitive(False)
         self._spinner.set_visible(True)
@@ -1533,45 +1560,102 @@ class BulkCloudUploadDialog(Adw.PreferencesDialog):
         def worker():
             ok_count = 0
             errors: list[str] = []
+            cancelled = False
             total = len(selected)
             for idx, (game, locs) in enumerate(selected, 1):
+                while not self._resume_evt.is_set():
+                    if self._cancel_evt.is_set():
+                        break
+                    GLib.idle_add(self._on_step, idx - 1, total, f"Paused ({idx - 1}/{total} uploaded)")
+                    self._resume_evt.wait(timeout=0.25)
+                if self._cancel_evt.is_set():
+                    cancelled = True
+                    break
                 GLib.idle_add(self._on_step, idx - 1, total, f"Backing up & uploading {game.name} ({idx}/{total})...")
                 try:
                     rec = self._win.backups.create_backup(game, locs, note=note)
+                    if self._cancel_evt.is_set():
+                        cancelled = True
+                        break
                     self._win.gdrive.upload_backup(rec)
                     ok_count += 1
                 except Exception as exc:
                     errors.append(f"{game.name}: {exc}")
                 GLib.idle_add(self._on_step, idx, total, f"Finished {game.name} ({idx}/{total})")
-            GLib.idle_add(self._on_upload_all_done, ok_count, total, errors)
+            GLib.idle_add(self._on_upload_all_done, ok_count, total, errors, cancelled)
 
         self._win._pool.submit(worker)
+
+    def _toggle_pause(self):
+        if not self._busy:
+            return
+        self._paused = not self._paused
+        if self._paused:
+            self._resume_evt.clear()
+            self._pause_btn.set_label("Resume")
+            self._spinner.stop()
+            self._act_row.set_title("Pausing after current game...")
+        else:
+            self._resume_evt.set()
+            self._pause_btn.set_label("Pause")
+            self._spinner.start()
+            self._act_row.set_title("Resuming upload...")
+
+    def _cancel_upload(self, silent: bool = False):
+        if not self._busy:
+            return
+        self._cancel_evt.set()
+        self._resume_evt.set()
+        if not silent:
+            self._cancel_btn.set_sensitive(False)
+            self._pause_btn.set_sensitive(False)
+            self._act_row.set_title("Cancelling after current game...")
 
     def _on_step(self, done: int, total: int, status: str):
         self._progress.set_fraction(done / max(total, 1))
         self._act_row.set_title(_escape(status))
         return False
 
-    def _on_upload_all_done(self, ok_count: int, total: int, errors: list[str]):
+    def _on_upload_all_done(self, ok_count: int, total: int, errors: list[str], cancelled: bool):
         self._busy = False
+        self._paused = False
         self._spinner.stop()
         self._spinner.set_visible(False)
+        self._pause_btn.set_visible(False)
+        self._cancel_btn.set_visible(False)
+        self._upload_btn.set_visible(True)
         for b in (self._btn_all, self._btn_new, self._btn_none):
             b.set_sensitive(True)
         self._update_count()
-        self._act_row.set_title(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+
+        if cancelled:
+            self._act_row.set_title(f"Cancelled ({ok_count}/{total} uploaded)")
+        else:
+            self._act_row.set_title(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
 
         if self._on_done:
             self._on_done()
-        self._win.toast(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+        self._win.toast(
+            f"Bulk upload cancelled ({ok_count}/{total} uploaded)"
+            if cancelled
+            else f"Uploaded {ok_count}/{total} game(s) to Google Drive"
+        )
 
-        body = f"Successfully backed up and uploaded {ok_count} of {total} selected game(s) to Google Drive."
+        if not self.get_mapped():
+            return False
+
+        if cancelled:
+            body = f"Bulk upload cancelled. Uploaded {ok_count} of {total} selected game(s) before stopping."
+            heading = "Bulk Upload Cancelled"
+        else:
+            body = f"Successfully backed up and uploaded {ok_count} of {total} selected game(s) to Google Drive."
+            heading = "Bulk Upload Complete"
         if errors:
             body += "\n\nSkipped / Failed:\n• " + "\n• ".join(errors[:6])
-        dlg = Adw.AlertDialog(heading="Bulk Upload Complete", body=body)
+        dlg = Adw.AlertDialog(heading=heading, body=body)
         dlg.add_response("ok", "Done")
         dlg.set_default_response("ok")
-        dlg.connect("response", lambda *_: self.close() if not errors else None)
+        dlg.connect("response", lambda *_: self.close() if (not errors and not cancelled) else None)
         dlg.present(self)
         return False
 
