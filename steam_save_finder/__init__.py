@@ -3,4 +3,4 @@
 APP_ID = "io.github.steamsavefinder.SteamSaveFinder"
 APP_NAME = "Steam Save Finder"
 AUTHOR = "itachi1621"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
