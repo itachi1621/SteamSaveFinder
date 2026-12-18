@@ -1489,7 +1489,7 @@ class MainWindow(QMainWindow):
         def worker():
             try:
                 out_path = RemoteAgentClient(remote_game.remote_device).pull_zip_to_dir(
-                    remote_game.kind, remote_game.appid, dest_dir
+                    remote_game.kind, remote_game.appid, remote_game.name, dest_dir
                 )
                 self._remote_zip_done.emit(out_path, None)
             except Exception as exc:

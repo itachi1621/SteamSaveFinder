@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 import threading
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -446,6 +448,18 @@ class BackupRestoreDialog(QDialog):
                 up.clicked.connect(lambda _c=False, r=rec: self._upload_to_drive(r))
                 row.addWidget(up)
 
+            push_btn = QPushButton("Push to Device")
+            push_btn.setToolTip("Push this backup to a Steam Deck or remote PC")
+            push_btn.clicked.connect(
+                lambda _c=False, r=rec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.note or r.id,
+                    archive_path=r.archive_path,
+                    game_hint=self._game,
+                ).exec()
+            )
+            row.addWidget(push_btn)
+
             shw = QPushButton("Show")
             shw.clicked.connect(
                 lambda _c=False, p=rec.archive_path: self._win.open_folder(os.path.dirname(p), p)
@@ -684,6 +698,18 @@ class BackupRestoreDialog(QDialog):
             rst.setProperty("primary", True)
             rst.clicked.connect(lambda _c=False, r=crec: self._download_cloud(r, then_restore=True))
             row.addWidget(rst)
+
+            push_btn = QPushButton("Push to Device")
+            push_btn.setToolTip("Push this cloud backup to a Steam Deck or remote PC")
+            push_btn.clicked.connect(
+                lambda _c=False, r=crec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.note or r.name,
+                    cloud_record=r,
+                    game_hint=self._game,
+                ).exec()
+            )
+            row.addWidget(push_btn)
 
             dl = QPushButton("Download")
             dl.clicked.connect(lambda _c=False, r=crec: self._download_cloud(r, then_restore=False))
@@ -1376,6 +1402,19 @@ class GoogleDriveDialog(QDialog):
             sl.setWordWrap(True)
             info.addWidget(sl)
             row.addLayout(info, 1)
+
+            push_btn = QPushButton("Push to Device")
+            push_btn.setToolTip("Push this cloud backup to a Steam Deck or remote PC")
+            push_btn.clicked.connect(
+                lambda _c=False, r=crec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.note or r.name,
+                    cloud_record=r,
+                    hint_name=r.game_name or r.name,
+                    hint_appid=r.appid,
+                ).exec()
+            )
+            row.addWidget(push_btn)
 
             dl = QPushButton("Download to Folder...")
             dl.setProperty("primary", True)
@@ -2900,3 +2939,307 @@ class RemoteBackupsDialog(QDialog):
             msg += f"\nSafety backup: {res['safety_backup']}"
         self._win.toast(msg.splitlines()[0])
         QMessageBox.information(self, "Remote Restore Complete", msg)
+
+
+# ------------------------------------------- Push Backup Archive to Device
+
+
+class PushBackupToDeviceDialog(QDialog):
+    _games_loaded = Signal(object, object)
+    _saves_loaded = Signal(object, object)
+    _push_done = Signal(object, object, object, object)
+
+    def __init__(
+        self,
+        window,
+        backup_label: str,
+        archive_path: str = "",
+        cloud_record: CloudBackupRecord | None = None,
+        game_hint: Game | None = None,
+        hint_name: str = "",
+        hint_appid: int = 0,
+    ):
+        super().__init__(window)
+        self._win = window
+        self._backup_label = backup_label
+        self._archive_path = archive_path
+        self._cloud_record = cloud_record
+        self._game_hint = game_hint
+        self._hint_name = hint_name or (game_hint.name if game_hint else "")
+        self._hint_appid = hint_appid or (game_hint.appid if game_hint else 0)
+        self._busy = False
+        self._devices: list[RemoteDevice] = []
+        self._remote_games: list[tuple[dict, str]] = []
+        self._remote_locs: list[dict] = []
+
+        self.setWindowTitle("Push Backup to Remote Device")
+        self.resize(680, 560)
+        self._games_loaded.connect(self._on_remote_games)
+        self._saves_loaded.connect(self._on_remote_saves)
+        self._push_done.connect(self._on_push_done)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # Source backup summary
+        src_card = QFrame()
+        src_card.setProperty("card", True)
+        sl = QVBoxLayout(src_card)
+        sl.setContentsMargins(14, 12, 14, 12)
+        st = QLabel(backup_label)
+        st.setProperty("heading", True)
+        src_kind = "Google Drive cloud backup" if cloud_record else "Local backup archive"
+        ss = QLabel(src_kind + (f" · {self._hint_name}" if self._hint_name else ""))
+        ss.setProperty("dim", True)
+        sl.addWidget(st)
+        sl.addWidget(ss)
+        root.addWidget(src_card)
+
+        # 1. Target Device
+        c1 = QFrame()
+        c1.setProperty("card", True)
+        l1 = QVBoxLayout(c1)
+        l1.setContentsMargins(14, 12, 14, 12)
+        h1 = QHBoxLayout()
+        t1 = QLabel("1. Target Device")
+        t1.setProperty("heading", True)
+        h1.addWidget(t1, 1)
+        mgr = QPushButton("Manage Devices...")
+        mgr.clicked.connect(self._open_devices)
+        h1.addWidget(mgr)
+        l1.addLayout(h1)
+        self._dev_combo = QComboBox()
+        self._dev_combo.currentIndexChanged.connect(lambda _i: self._load_remote_games())
+        l1.addWidget(self._dev_combo)
+        root.addWidget(c1)
+
+        # 2. Target Game & Save Folder
+        c2 = QFrame()
+        c2.setProperty("card", True)
+        l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(14, 12, 14, 12)
+        l2.setSpacing(8)
+        t2 = QLabel("2. Target Game & Save Folder")
+        t2.setProperty("heading", True)
+        l2.addWidget(t2)
+        self._rgame_combo = QComboBox()
+        self._rgame_combo.currentIndexChanged.connect(lambda _i: self._load_remote_saves())
+        l2.addWidget(self._rgame_combo)
+        self._rloc_combo = QComboBox()
+        self._rloc_combo.currentIndexChanged.connect(lambda _i: self._update_path_preview())
+        l2.addWidget(self._rloc_combo)
+        self._path_lbl = QLabel("")
+        self._path_lbl.setProperty("mono", True)
+        self._path_lbl.setWordWrap(True)
+        self._path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        l2.addWidget(self._path_lbl)
+        root.addWidget(c2)
+
+        # 3. Safety options
+        c3 = QFrame()
+        c3.setProperty("card", True)
+        l3 = QVBoxLayout(c3)
+        l3.setContentsMargins(14, 12, 14, 12)
+        l3.setSpacing(6)
+        self._safety_chk = QCheckBox("Auto-backup target saves on remote device first (Recommended)")
+        self._safety_chk.setChecked(True)
+        self._clean_chk = QCheckBox("Clean replace destination folder (off = merge & overwrite)")
+        self._clean_chk.setChecked(False)
+        l3.addWidget(self._safety_chk)
+        l3.addWidget(self._clean_chk)
+        root.addWidget(c3)
+        root.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        foot.addWidget(cancel)
+        self._push_btn = QPushButton("Push Backup")
+        self._push_btn.setProperty("primary", True)
+        self._push_btn.clicked.connect(self._run_push)
+        foot.addWidget(self._push_btn)
+        root.addLayout(foot)
+
+        self._reload_devices()
+
+    def _open_devices(self):
+        RemoteDevicesDialog(self._win).exec()
+        self._reload_devices()
+
+    def _reload_devices(self):
+        self._devices = self._win.get_saved_devices()
+        self._dev_combo.blockSignals(True)
+        self._dev_combo.clear()
+        if not self._devices:
+            self._dev_combo.addItem("No devices paired - click Manage Devices")
+        else:
+            for d in self._devices:
+                self._dev_combo.addItem(f"{d.name} ({d.host}:{d.port})")
+            self._dev_combo.setCurrentIndex(0)
+        self._dev_combo.blockSignals(False)
+        self._load_remote_games()
+
+    def _current_device(self) -> RemoteDevice | None:
+        i = self._dev_combo.currentIndex()
+        return self._devices[i] if 0 <= i < len(self._devices) else None
+
+    def _load_remote_games(self):
+        dev = self._current_device()
+        self._remote_games = []
+        self._remote_locs = []
+        self._rgame_combo.blockSignals(True)
+        self._rgame_combo.clear()
+        self._rloc_combo.clear()
+        if not dev:
+            self._rgame_combo.addItem("Connect a device first")
+            self._rgame_combo.blockSignals(False)
+            self._update_path_preview()
+            return
+        self._rgame_combo.addItem(f"Loading games from {dev.name}...")
+        self._rgame_combo.blockSignals(False)
+
+        def worker():
+            try:
+                games = RemoteAgentClient(dev).list_games()
+                self._games_loaded.emit(games, None)
+            except Exception as exc:
+                self._games_loaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_games(self, games: list[dict] | None, err: Exception | None):
+        self._rgame_combo.blockSignals(True)
+        self._rgame_combo.clear()
+        if err:
+            self._rgame_combo.addItem(f"Error: {err}")
+            self._rgame_combo.blockSignals(False)
+            return
+        raw = games or []
+        hint_game = self._game_hint or Game(
+            kind="steam",
+            appid=self._hint_appid,
+            name=self._hint_name or "Backup",
+        )
+        matched = match_remote_games(hint_game, raw, self._hint_appid) if (self._hint_name or self._hint_appid) else []
+        matched_uids = {rg["uid"] for rg, _r in matched}
+        choices: list[tuple[dict, str]] = [(rg, f"★ {rg['name']} (#{rg['appid']}) - {r}") for rg, r in matched]
+        for rg in sorted([g for g in raw if g["uid"] not in matched_uids], key=lambda x: x["name"].lower()):
+            choices.append((rg, f"{rg['name']} (#{rg['appid']})"))
+        self._remote_games = choices
+        for _g, lbl in choices:
+            self._rgame_combo.addItem(lbl)
+        if not choices:
+            self._rgame_combo.addItem("No games found on remote device")
+        self._rgame_combo.blockSignals(False)
+        self._load_remote_saves()
+
+    def _current_remote_game(self) -> dict | None:
+        i = self._rgame_combo.currentIndex()
+        return self._remote_games[i][0] if 0 <= i < len(self._remote_games) else None
+
+    def _load_remote_saves(self):
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        self._remote_locs = []
+        self._rloc_combo.clear()
+        if not dev or not rg:
+            self._update_path_preview()
+            return
+        self._rloc_combo.addItem("Scanning remote save folders...")
+
+        def worker():
+            try:
+                data = RemoteAgentClient(dev).get_saves(rg["kind"], int(rg["appid"]))
+                self._saves_loaded.emit(data, None)
+            except Exception as exc:
+                self._saves_loaded.emit(None, exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_remote_saves(self, data: dict | None, err: Exception | None):
+        self._rloc_combo.clear()
+        if err:
+            self._rloc_combo.addItem(f"Error: {err}")
+            return
+        locs = [l for l in (data.get("locations") or []) if not l.get("is_config_only")] or (data.get("locations") or [])
+        self._remote_locs = locs
+        for l in locs:
+            short = os.path.basename(l["path"].rstrip("\\/")) or l["path"]
+            lbl = f"{short} ({l.get('files', 0)} files)" if l.get("matched") else f"{short} (will create)"
+            self._rloc_combo.addItem(lbl)
+        if not locs:
+            self._rloc_combo.addItem("No save folders detected on remote device")
+        self._update_path_preview()
+
+    def _update_path_preview(self):
+        ri = self._rloc_combo.currentIndex()
+        if 0 <= ri < len(self._remote_locs):
+            rl = self._remote_locs[ri]
+            meta = (
+                f"{rl.get('files', 0):,} files · {format_bytes(rl.get('size', 0))}"
+                if rl.get("matched")
+                else "will be created on push"
+            )
+            self._path_lbl.setText(f"{rl['path']}  ({meta})")
+        else:
+            self._path_lbl.setText("No remote save folder selected")
+
+    def _run_push(self):
+        if self._busy:
+            return
+        dev = self._current_device()
+        rg = self._current_remote_game()
+        ri = self._rloc_combo.currentIndex()
+        if not dev or not rg or ri >= len(self._remote_locs):
+            QMessageBox.warning(self, "Missing Selection", "Select a target device, remote game, and save folder.")
+            return
+        rl = self._remote_locs[ri]
+        clean = self._clean_chk.isChecked()
+        safety = self._safety_chk.isChecked()
+
+        self._busy = True
+        self._push_btn.setEnabled(False)
+        self._push_btn.setText("Pushing...")
+
+        def worker():
+            tmp_dl_dir = ""
+            try:
+                zip_path = self._archive_path
+                if not zip_path and self._cloud_record:
+                    tmp_dl_dir = tempfile.mkdtemp(prefix="ssf_cloud_push_")
+                    zip_path = self._win.gdrive.download_to_dir(self._cloud_record, tmp_dl_dir)
+                res = RemoteAgentClient(dev).push_backup_archive(
+                    zip_path,
+                    rg["kind"],
+                    int(rg["appid"]),
+                    remote_path=rl["path"],
+                    clean_replace=clean,
+                    safety_backup=safety,
+                )
+                self._push_done.emit(dev, rg, res, None)
+            except Exception as exc:
+                self._push_done.emit(dev, rg, None, exc)
+            finally:
+                if tmp_dl_dir:
+                    shutil.rmtree(tmp_dl_dir, ignore_errors=True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_push_done(self, dev: RemoteDevice, rg: dict, res: dict | None, err: Exception | None):
+        self._busy = False
+        self._push_btn.setEnabled(True)
+        self._push_btn.setText("Push Backup")
+        if err:
+            QMessageBox.critical(self, "Push Backup Failed", str(err))
+            return
+        msg = (
+            f"Pushed {res.get('files_copied', 0):,} file(s) ({format_bytes(res.get('bytes_copied', 0))}) "
+            f"to {rg['name']} on {dev.name}."
+        )
+        if res.get("safety_backup"):
+            msg += f"\nSafety backup on {dev.name}: {res['safety_backup']}"
+        self._win.toast(msg.splitlines()[0])
+        QMessageBox.information(self, "Backup Pushed to Device", msg)
+        self.accept()

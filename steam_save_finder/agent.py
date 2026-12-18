@@ -531,21 +531,23 @@ class AgentServer:
                     cid = str(body.get("client_id") or "").strip()
                     csec = str(body.get("client_secret") or "").strip()
                     tok = body.get("token") if isinstance(body.get("token"), dict) else None
-                    if not cid and not tok:
-                        self._send_json(400, {"error": "Provide client_id or an OAuth token bundle."})
+                    has_auto = "auto_upload" in body
+                    if not cid and not tok and not has_auto:
+                        self._send_json(400, {"error": "Provide client_id, an OAuth token bundle, or auto_upload."})
                         return
                     with agent._lock:
                         if cid:
                             agent.config.gdrive_client_id = cid
                             agent.config.gdrive_client_secret = csec
-                        if "auto_upload" in body:
+                        if has_auto:
                             agent.config.gdrive_auto_upload = bool(body.get("auto_upload"))
                         agent.config.save()
-                        agent.gdrive.import_auth_bundle(
-                            agent.config.gdrive_client_id,
-                            agent.config.gdrive_client_secret,
-                            tok,
-                        )
+                        if cid or tok:
+                            agent.gdrive.import_auth_bundle(
+                                agent.config.gdrive_client_id,
+                                agent.config.gdrive_client_secret,
+                                tok,
+                            )
                     self._send_json(200, {
                         "configured": agent.gdrive.is_configured,
                         "signed_in": agent.gdrive.is_signed_in,
