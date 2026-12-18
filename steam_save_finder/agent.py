@@ -23,7 +23,7 @@ import urllib.parse
 import zipfile
 
 from . import VERSION
-from .backup import BackupManager, SaveOperationError, _apply_staged_directory, _validate_zip_member
+from .backup import BackupManager, SaveOperationError, _apply_staged_directory, _validate_zip_member, extract_save_archive_to_dir
 from .config import CONFIG_DIR, Config
 from .gdrive import DriveError, GoogleDriveClient
 from .manifest import Manifest
@@ -754,20 +754,18 @@ class AgentServer:
                                     out_f.write(chunk)
                                     rem -= len(chunk)
 
-                            with zipfile.ZipFile(tmp_zip, "r") as zf:
-                                bad = zf.testzip()
-                                if bad is not None:
-                                    self._send_json(400, {"error": f"Uploaded archive is corrupted ({bad})"})
-                                    return
-                                members = [n for n in zf.namelist() if not n.endswith("/")]
-                                if not members:
-                                    self._send_json(400, {"error": "Uploaded save archive is empty"})
-                                    return
-                                for m in members:
-                                    out_file = _validate_zip_member(m, staging)
-                                    os.makedirs(os.path.dirname(out_file), exist_ok=True)
-                                    with zf.open(m, "r") as sf, open(out_file, "wb") as df:
-                                        shutil.copyfileobj(sf, df)
+                            try:
+                                extracted = extract_save_archive_to_dir(
+                                    tmp_zip,
+                                    staging,
+                                    dest_dir=dest_path,
+                                )
+                            except (zipfile.BadZipFile, SaveOperationError) as exc:
+                                self._send_json(400, {"error": str(exc)})
+                                return
+                            if extracted == 0:
+                                self._send_json(400, {"error": "Uploaded save archive is empty"})
+                                return
 
                             safety_id = ""
                             if safety and os.path.isdir(dest_path) and os.listdir(dest_path):

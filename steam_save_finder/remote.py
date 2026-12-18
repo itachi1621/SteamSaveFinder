@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import dataclass
 
 from .agent import DEFAULT_AGENT_PORT, DISCOVERY_PORT, DISCOVERY_PROBE
-from .backup import BackupManager, OperationResult, SaveOperationError, _apply_staged_directory, _validate_zip_member
+from .backup import BackupManager, OperationResult, SaveOperationError, _apply_staged_directory, _validate_zip_member, extract_save_archive_to_dir
 from .manifest import CACHE_DIR, normalize, normalize_loose
 from .saves import SaveLocation, SaveReport
 from .steam import Game, Library
@@ -446,37 +446,17 @@ class RemoteAgentClient:
 
         tmp_dir = tempfile.mkdtemp(prefix="ssf_push_bk_")
         try:
-            prefix = f"loc_{location_index}/"
-            extracted = 0
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                bad = zf.testzip()
-                if bad is not None:
-                    raise RemoteError(f"Backup archive is corrupted ({bad}).")
-                names = zf.namelist()
-                has_loc = any(n.startswith(prefix) and not n.endswith("/") for n in names)
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    name = info.filename.replace("\\", "/")
-                    if has_loc:
-                        if not name.startswith(prefix):
-                            continue
-                        rel = name[len(prefix):]
-                    else:
-                        if name == "manifest.json":
-                            continue
-                        rel = name
-                    norm = os.path.normpath(rel).lstrip("/\\")
-                    if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
-                        continue
-                    dest = os.path.realpath(os.path.join(tmp_dir, norm))
-                    root_real = os.path.realpath(tmp_dir)
-                    if dest != root_real and not dest.startswith(root_real + os.sep):
-                        continue
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f)
-                    extracted += 1
+            archive_stem = os.path.splitext(os.path.basename(archive_path))[0]
+            try:
+                extracted = extract_save_archive_to_dir(
+                    archive_path,
+                    tmp_dir,
+                    location_index=location_index,
+                    dest_dir=remote_path,
+                    archive_stem=archive_stem,
+                )
+            except (zipfile.BadZipFile, SaveOperationError, OSError) as exc:
+                raise RemoteError(str(exc)) from exc
 
             if extracted == 0:
                 raise RemoteError("Backup archive does not contain any save files to push.")
