@@ -154,8 +154,20 @@ class AgentRemoteTests(unittest.TestCase):
             )
             self.assertEqual(push_bk_res["files_copied"], 1)
 
-            # Remote update check endpoint responds cleanly
-            upd = client.check_remote_update()
+            # Remote update check endpoint responds cleanly (mocked so CI tag checkouts stay offline/deterministic)
+            from unittest.mock import patch
+            from steam_save_finder.updater import UpdateInfo
+
+            fake_info = UpdateInfo(
+                available=False,
+                mode="git",
+                current_version="v1.3.0",
+                latest_version="v1.3.0",
+                summary="Up to date.",
+                branch="main",
+            )
+            with patch("steam_save_finder.agent.check_for_updates", return_value=fake_info):
+                upd = client.check_remote_update()
             self.assertIn("available", upd)
             self.assertIn("current_version", upd)
 

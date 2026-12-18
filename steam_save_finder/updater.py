@@ -224,45 +224,43 @@ def check_for_updates() -> UpdateInfo:
     """Check whether a newer version is available via Git remote or GitHub Releases."""
     repo = _repo_root()
     if repo:
-        rc, branch, err = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-        if rc != 0 or not branch or branch == "HEAD":
-            raise UpdateError(f"Could not determine active git branch: {err}")
+        rc, branch, _err = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        if rc == 0 and branch and branch != "HEAD":
+            rc, _out, err = _run_git(repo, "fetch", "--quiet", "origin", branch)
+            if rc != 0:
+                raise UpdateError(f"Could not fetch updates from origin/{branch}: {err}")
 
-        rc, _out, err = _run_git(repo, "fetch", "--quiet", "origin", branch)
-        if rc != 0:
-            raise UpdateError(f"Could not fetch updates from origin/{branch}: {err}")
+            rc, count_str, _ = _run_git(repo, "rev-list", "--count", f"HEAD..origin/{branch}")
+            behind = int(count_str) if (rc == 0 and count_str.isdigit()) else 0
 
-        rc, count_str, _ = _run_git(repo, "rev-list", "--count", f"HEAD..origin/{branch}")
-        behind = int(count_str) if (rc == 0 and count_str.isdigit()) else 0
+            rc_h, cur_sha, _ = _run_git(repo, "rev-parse", "--short", "HEAD")
+            rc_r, rem_sha, _ = _run_git(repo, "rev-parse", "--short", f"origin/{branch}")
+            cur_label = f"v{VERSION} ({cur_sha})" if rc_h == 0 else f"v{VERSION}"
+            rem_label = f"origin/{branch} ({rem_sha})" if rc_r == 0 else f"origin/{branch}"
 
-        rc_h, cur_sha, _ = _run_git(repo, "rev-parse", "--short", "HEAD")
-        rc_r, rem_sha, _ = _run_git(repo, "rev-parse", "--short", f"origin/{branch}")
-        cur_label = f"v{VERSION} ({cur_sha})" if rc_h == 0 else f"v{VERSION}"
-        rem_label = f"origin/{branch} ({rem_sha})" if rc_r == 0 else f"origin/{branch}"
-
-        if behind > 0:
-            _, log_out, _ = _run_git(repo, "log", "--oneline", "-n", "12", f"HEAD..origin/{branch}")
-            commits = [line for line in log_out.splitlines() if line.strip()]
-            highlights = _changelog_highlights(repo, branch) or summarize_changes(commits)
+            if behind > 0:
+                _, log_out, _ = _run_git(repo, "log", "--oneline", "-n", "12", f"HEAD..origin/{branch}")
+                commits = [line for line in log_out.splitlines() if line.strip()]
+                highlights = _changelog_highlights(repo, branch) or summarize_changes(commits)
+                return UpdateInfo(
+                    available=True,
+                    mode="git",
+                    current_version=cur_label,
+                    latest_version=rem_label,
+                    summary="A new version of Steam Save Finder is ready to install.",
+                    commits=commits,
+                    highlights=highlights,
+                    branch=branch,
+                    release_url=f"https://github.com/{REPO_SLUG}/commits/{branch}",
+                )
             return UpdateInfo(
-                available=True,
+                available=False,
                 mode="git",
                 current_version=cur_label,
-                latest_version=rem_label,
-                summary="A new version of Steam Save Finder is ready to install.",
-                commits=commits,
-                highlights=highlights,
+                latest_version=cur_label,
+                summary=f"You are up to date on branch {branch}.",
                 branch=branch,
-                release_url=f"https://github.com/{REPO_SLUG}/commits/{branch}",
             )
-        return UpdateInfo(
-            available=False,
-            mode="git",
-            current_version=cur_label,
-            latest_version=cur_label,
-            summary=f"You are up to date on branch {branch}.",
-            branch=branch,
-        )
 
     # Frozen executable or non-git install: check GitHub Releases
     rel = _fetch_latest_release()
