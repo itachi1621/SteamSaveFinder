@@ -390,6 +390,10 @@ class MainWindow(Adw.ApplicationWindow):
         devices_btn.set_action_name("win.devices")
         sb_header.pack_end(devices_btn)
 
+        cloud_btn = Gtk.Button(icon_name="weather-overcast-symbolic", tooltip_text="Manage Cloud Saves (Google Drive)")
+        cloud_btn.set_action_name("win.gdrive")
+        sb_header.pack_end(cloud_btn)
+
         menu = Gio.Menu()
         menu.append("Show Steam Tools & Runtimes", "win.show-tools")
         menu.append("Update Save Database", "win.update-db")

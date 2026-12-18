@@ -134,6 +134,30 @@ class GDriveAndUpdaterTests(unittest.TestCase):
         self.assertEqual(linux_ch, ["main", "testing"])
         self.assertEqual(win_ch, ["windows", "windows-testing"])
 
+    def test_drive_utf8_prop_trim_and_cross_os_restore_override(self):
+        from steam_save_finder.backup import BackupLocationRecord, BackupRecord, resolve_restore_override
+        from steam_save_finder.gdrive import _trim_utf8_prop
+        from steam_save_finder.saves import SaveLocation, SaveReport
+
+        cjk_name = "ドラゴンクエスト" * 20
+        trimmed = _trim_utf8_prop("game_name", cjk_name)
+        self.assertLessEqual(len("game_name".encode("utf-8")) + len(trimmed.encode("utf-8")), 124)
+
+        local_dir = os.path.join(self.root, "local_saves")
+        os.makedirs(local_dir, exist_ok=True)
+        rec = BackupRecord(
+            archive_path=os.path.join(self.root, "b.zip"),
+            created_at=1.0,
+            game_uid="steam:100",
+            game_name="Test",
+            game_kind="steam",
+            appid=100,
+            runtime="proton",
+            locations=[BackupLocationRecord(index=0, original_path=r"C:\Users\Alice\AppData\Local\Test", source="manifest", tags=["save"], files=1, size=10)],
+        )
+        rep = SaveReport(locations=[SaveLocation(path=local_dir, source="manifest", tags={"save"}, matched=True, files=1, size=10)])
+        self.assertEqual(resolve_restore_override(rec, rep), local_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

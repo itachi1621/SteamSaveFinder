@@ -276,8 +276,9 @@ class RemoteAgentClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
 
         fd, tmp_zip = tempfile.mkstemp(dir=dest_dir, prefix=".tmp_rbk_", suffix=".zip")
+        os.close(fd)
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_zip, "wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
             with zipfile.ZipFile(tmp_zip, "r") as zf:
                 bad = zf.testzip()
@@ -309,8 +310,9 @@ class RemoteAgentClient:
             method="GET",
         )
         fd, tmp_zip = tempfile.mkstemp(dir=dest_dir, prefix=".tmp_rpull_", suffix=".zip")
+        os.close(fd)
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_zip, "wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
             with zipfile.ZipFile(tmp_zip, "r") as zf:
                 bad = zf.testzip()
@@ -491,10 +493,11 @@ class RemoteAgentClient:
             method="GET",
         )
         fd, tmp_zip = tempfile.mkstemp(prefix="ssf_recv_", suffix=".zip")
+        os.close(fd)
         staging = tempfile.mkdtemp(prefix="ssf_recv_stage_")
         try:
             try:
-                with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
+                with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_zip, "wb") as out_f:
                     shutil.copyfileobj(resp, out_f)
             except urllib.error.HTTPError as exc:
                 msg = ""

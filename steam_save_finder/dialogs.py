@@ -21,8 +21,9 @@ from .backup import (
     SaveTransferManager,
     TransferCandidate,
     TransferTargetPath,
+    resolve_restore_override,
 )
-from .agent import DEFAULT_AGENT_PORT, _local_ip_hint
+from .agent import DEFAULT_AGENT_PORT, _is_game_running, _local_ip_hint
 from .desktop import format_bytes, format_timestamp, open_uri, pretty_path
 from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
 from .remote import RemoteAgentClient, RemoteDevice, RemoteError, discover_lan_agents, match_remote_games
@@ -300,7 +301,18 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
     def _confirm_restore(self, rec: BackupRecord):
         if self._busy:
             return
-        targets_txt = "\n".join(f"• {pretty_path(l.original_path)}" for l in rec.locations)
+        if _is_game_running(self._game):
+            show_error_dialog(
+                self,
+                "Game Is Currently Running",
+                f"Close {self._game.name} before restoring saves so the game does not overwrite them.",
+            )
+            return
+        override = resolve_restore_override(rec, self._report)
+        if override:
+            targets_txt = f"• {pretty_path(override)} (mapped to this PC's save folder)"
+        else:
+            targets_txt = "\n".join(f"• {pretty_path(l.original_path)}" for l in rec.locations)
         dlg = Adw.AlertDialog(
             heading="Restore Save Backup?",
             body=f"This will restore {rec.total_files:,} file(s) from {format_timestamp(rec.created_at)} to:\n\n{targets_txt}",
@@ -322,12 +334,12 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
 
         def on_resp(_d, resp):
             if resp == "restore":
-                self._run_restore(rec, clean_chk.get_active(), safety_chk.get_active())
+                self._run_restore(rec, clean_chk.get_active(), safety_chk.get_active(), override)
 
         dlg.connect("response", on_resp)
         dlg.present(self)
 
-    def _run_restore(self, rec: BackupRecord, clean_replace: bool, safety_backup: bool):
+    def _run_restore(self, rec: BackupRecord, clean_replace: bool, safety_backup: bool, override_target: str = ""):
         self._busy = True
 
         def worker():
@@ -337,6 +349,7 @@ class BackupRestoreDialog(Adw.PreferencesDialog):
                     game=self._game,
                     clean_replace=clean_replace,
                     create_safety_backup=safety_backup,
+                    override_target=override_target,
                 )
                 GLib.idle_add(self._on_restore_done, res, None)
             except Exception as exc:
@@ -2315,6 +2328,13 @@ class DeviceSyncDialog(Adw.PreferencesDialog):
         if is_push and not local_loc.folder_exists:
             show_error_dialog(self, "No Local Saves", "The selected local save folder does not exist yet.")
             return
+        if not is_push and _is_game_running(self._game):
+            show_error_dialog(
+                self,
+                "Game Is Currently Running",
+                f"Close {self._game.name} before pulling saves from {dev.name} so the game does not overwrite them.",
+            )
+            return
         if not is_push and not remote_loc.get("matched"):
             show_error_dialog(self, "No Remote Saves", "The selected remote save folder has no files yet.")
             return
@@ -2390,7 +2410,7 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
         self.add(page)
 
         create_group = Adw.PreferencesGroup(
-            title=f"Create Backup on {self._device.name}",
+            title=_escape(f"Create Backup on {self._device.name}"),
             description=_escape(f"Snapshots {remote_game.name}'s save files directly on {self._device.name}."),
         )
         self._note_entry = Adw.EntryRow(title="Optional Label / Note")
@@ -2421,7 +2441,7 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
         page.add(create_group)
 
         self._list_group = Adw.PreferencesGroup(
-            title=f"Saved Backups on {self._device.name}",
+            title=_escape(f"Saved Backups on {self._device.name}"),
             description="Restore any snapshot directly on the remote device (takes an automatic safety backup first).",
         )
         ref_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh remote backups")
@@ -2449,7 +2469,7 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
 
     def _refresh(self):
         self._clear_rows()
-        loading = Adw.ActionRow(title=f"Loading backups from {self._device.name}...")
+        loading = Adw.ActionRow(title=_escape(f"Loading backups from {self._device.name}..."))
         self._list_group.add(loading)
         self._rows.append(loading)
 
@@ -2719,6 +2739,7 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
         self._win = window
         self._device = device
         self._busy = False
+        self._syncing_sw = False
 
         self.set_title(f"Google Drive on {device.name}")
         self.set_content_width(620)
@@ -2728,7 +2749,7 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
         self.add(page)
 
         status_group = Adw.PreferencesGroup(
-            title=f"Google Drive Status on {device.name}",
+            title=_escape(f"Google Drive Status on {device.name}"),
             description=(
                 "Push your Google Drive setup to a headless Steam Deck or remote PC so it can "
                 "upload and sync backups without needing a browser on that device."
@@ -2745,6 +2766,7 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
             subtitle="Automatically upload new backups created on this remote device to Google Drive",
         )
         self._auto_sw.set_active(True)
+        self._auto_sw.connect("notify::active", self._on_auto_toggled)
         status_group.add(self._auto_sw)
         page.add(status_group)
 
@@ -2816,7 +2838,9 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
             self._status_row.set_title("Could not query remote device")
             self._status_row.set_subtitle(_escape(str(err)))
             return False
+        self._syncing_sw = True
         self._auto_sw.set_active(bool(st.get("auto_upload", False)))
+        self._syncing_sw = False
         if st.get("signed_in"):
             email = st.get("user_email") or "Google account"
             self._status_row.set_title("Connected to Google Drive")
@@ -2864,6 +2888,21 @@ class RemoteGDriveDialog(Adw.PreferencesDialog):
             show_error_dialog(self, "Invalid Credentials File", str(exc))
             return
         self._push_config(cid, csec, self._auto_sw.get_active(), None)
+
+    def _on_auto_toggled(self, sw: Adw.SwitchRow, _pspec):
+        if self._syncing_sw or self._busy:
+            return
+        want = sw.get_active()
+        self._set_busy(True)
+
+        def worker():
+            try:
+                st = RemoteAgentClient(self._device).configure_gdrive(auto_upload=want)
+                GLib.idle_add(self._on_pushed, st, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_pushed, None, exc)
+
+        self._win._pool.submit(worker)
 
     def _push_config(self, cid: str, csec: str, auto_upload: bool, token: dict | None):
         self._set_busy(True)

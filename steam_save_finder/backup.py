@@ -480,7 +480,9 @@ class BackupManager:
         # Clean up empty parent folder
         parent = os.path.dirname(record.archive_path)
         try:
-            if parent.startswith(self.backup_dir) and parent != self.backup_dir and not os.listdir(parent):
+            p_real = os.path.normcase(os.path.realpath(parent))
+            b_real = os.path.normcase(os.path.realpath(self.backup_dir))
+            if p_real.startswith(b_real + os.sep) and not os.listdir(parent):
                 os.rmdir(parent)
         except OSError:
             pass
@@ -618,6 +620,27 @@ def _apply_staged_directory(src_dir: str, dest_dir: str, clean_replace: bool) ->
     if files_copied == 0:
         raise SaveOperationError("No files were copied to the destination folder.")
     return files_copied, bytes_copied, warnings
+
+
+def resolve_restore_override(record: BackupRecord, report: SaveReport | None) -> str:
+    """If a single-location backup came from another machine or OS, return the best local save path."""
+    if not report or len(record.locations) != 1:
+        return ""
+    orig = record.locations[0].original_path or ""
+    if orig and os.path.isdir(orig):
+        return ""
+    is_win_path = bool(re.match(r"^[A-Za-z]:[\\/]", orig))
+    is_foreign_os = (os.name != "nt" and is_win_path) or (os.name == "nt" and orig.startswith("/"))
+    parent_exists = bool(orig and os.path.isdir(os.path.dirname(orig.rstrip("\\/"))))
+    if is_foreign_os or not parent_exists:
+        if report.best and report.best.path:
+            return report.best.path
+        non_cfg = [l for l in report.missing if not l.is_config_only and l.path]
+        if non_cfg:
+            return non_cfg[0].path
+        if report.missing and report.missing[0].path:
+            return report.missing[0].path
+    return ""
 
 
 class SaveTransferManager:

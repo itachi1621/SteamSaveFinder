@@ -99,6 +99,15 @@ def _http_json(req: urllib.request.Request, timeout: int = 30) -> dict:
         raise DriveError(f"Google Drive request failed: {exc}") from exc
 
 
+def _trim_utf8_prop(key: str, value: str, max_bytes: int = 124) -> str:
+    """Truncate a Drive appProperties value so key + value stays within Google's 124-byte UTF-8 limit."""
+    budget = max(0, max_bytes - len(key.encode("utf-8")))
+    encoded = (value or "").encode("utf-8")
+    if len(encoded) <= budget:
+        return value or ""
+    return encoded[:budget].decode("utf-8", errors="ignore")
+
+
 class GoogleDriveClient:
     """Manages OAuth tokens and backup upload/list/download/delete on Google Drive."""
 
@@ -109,6 +118,7 @@ class GoogleDriveClient:
         self._token: dict = {}
         self._folder_id: str = ""
         self._lock = threading.Lock()
+        self._folder_lock = threading.Lock()
         self._load_token()
 
     def configure(self, client_id: str, client_secret: str = "") -> None:
@@ -355,36 +365,37 @@ class GoogleDriveClient:
 
     # ------------------------------------------------------------ Drive API v3
     def ensure_backup_folder(self) -> str:
-        if self._folder_id:
-            return self._folder_id
+        with self._folder_lock:
+            if self._folder_id:
+                return self._folder_id
 
-        q = (
-            f"name='{DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' "
-            "and trashed=false"
-        )
-        url = f"{DRIVE_FILES_URL}?{urllib.parse.urlencode({'q': q, 'fields': 'files(id,name)', 'pageSize': '5'})}"
-        req = urllib.request.Request(url, headers=self._auth_headers())
-        data = _http_json(req)
-        files = data.get("files") or []
-        if files:
-            self._folder_id = files[0]["id"]
-            return self._folder_id
+            q = (
+                f"name='{DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' "
+                "and trashed=false"
+            )
+            url = f"{DRIVE_FILES_URL}?{urllib.parse.urlencode({'q': q, 'fields': 'files(id,name)', 'pageSize': '5'})}"
+            req = urllib.request.Request(url, headers=self._auth_headers())
+            data = _http_json(req)
+            files = data.get("files") or []
+            if files:
+                self._folder_id = files[0]["id"]
+                return self._folder_id
 
-        # Create folder
-        meta = json.dumps({
-            "name": DRIVE_FOLDER_NAME,
-            "mimeType": "application/vnd.google-apps.folder",
-            "appProperties": {"ssf_root": "1"},
-        }).encode("utf-8")
-        headers = self._auth_headers()
-        headers["Content-Type"] = "application/json; charset=utf-8"
-        req = urllib.request.Request(DRIVE_FILES_URL, data=meta, headers=headers, method="POST")
-        created = _http_json(req)
-        fid = created.get("id")
-        if not fid:
-            raise DriveError("Could not create backup folder on Google Drive.")
-        self._folder_id = fid
-        return fid
+            # Create folder
+            meta = json.dumps({
+                "name": DRIVE_FOLDER_NAME,
+                "mimeType": "application/vnd.google-apps.folder",
+                "appProperties": {"ssf_root": "1"},
+            }).encode("utf-8")
+            headers = self._auth_headers()
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            req = urllib.request.Request(DRIVE_FILES_URL, data=meta, headers=headers, method="POST")
+            created = _http_json(req)
+            fid = created.get("id")
+            if not fid:
+                raise DriveError("Could not create backup folder on Google Drive.")
+            self._folder_id = fid
+            return fid
 
     def upload_backup(self, record: BackupRecord) -> CloudBackupRecord:
         if not os.path.isfile(record.archive_path):
@@ -396,12 +407,12 @@ class GoogleDriveClient:
             "parents": [folder_id],
             "appProperties": {
                 "ssf_backup": "1",
-                "game_uid": record.game_uid,
-                "game_name": record.game_name[:110],
-                "game_kind": record.game_kind,
+                "game_uid": _trim_utf8_prop("game_uid", record.game_uid),
+                "game_name": _trim_utf8_prop("game_name", record.game_name),
+                "game_kind": _trim_utf8_prop("game_kind", record.game_kind),
                 "appid": str(record.appid),
                 "created_at": str(int(record.created_at)),
-                "note": record.note[:110],
+                "note": _trim_utf8_prop("note", record.note),
                 "total_files": str(record.total_files),
                 "total_size": str(record.total_size),
             },
@@ -433,15 +444,24 @@ class GoogleDriveClient:
             safe_uid = game.uid.replace("'", "")
             q += f" and appProperties has {{ key='game_uid' and value='{safe_uid}' }}"
 
-        params = urllib.parse.urlencode({
-            "q": q,
-            "fields": "files(id,name,size,createdTime,appProperties)",
-            "orderBy": "createdTime desc",
-            "pageSize": "100",
-        })
-        req = urllib.request.Request(f"{DRIVE_FILES_URL}?{params}", headers=self._auth_headers())
-        data = _http_json(req)
-        records = [self._record_from_file(f) for f in (data.get("files") or [])]
+        records: list[CloudBackupRecord] = []
+        page_token = ""
+        for _ in range(10):
+            query_params = {
+                "q": q,
+                "fields": "nextPageToken,files(id,name,size,createdTime,appProperties)",
+                "orderBy": "createdTime desc",
+                "pageSize": "100",
+            }
+            if page_token:
+                query_params["pageToken"] = page_token
+            params = urllib.parse.urlencode(query_params)
+            req = urllib.request.Request(f"{DRIVE_FILES_URL}?{params}", headers=self._auth_headers())
+            data = _http_json(req)
+            records.extend(self._record_from_file(f) for f in (data.get("files") or []))
+            page_token = str(data.get("nextPageToken") or "")
+            if not page_token:
+                break
         records.sort(key=lambda r: r.created_at, reverse=True)
         return records
 
@@ -458,8 +478,9 @@ class GoogleDriveClient:
         req = urllib.request.Request(url, headers=self._auth_headers())
 
         fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".tmp_dl_", suffix=".zip")
+        os.close(fd)
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp, os.fdopen(fd, "wb") as out_f:
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as out_f:
                 while True:
                     chunk = resp.read(256 * 1024)
                     if not chunk:
