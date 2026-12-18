@@ -46,8 +46,11 @@ from .updater import (
     UpdateInfo,
     apply_git_update,
     apply_windows_exe_update,
+    available_channels,
     check_for_updates,
+    current_git_branch,
     restart_app,
+    switch_git_branch,
 )
 
 
@@ -1564,6 +1567,7 @@ class GoogleDriveDialog(QDialog):
 class UpdateDialog(QDialog):
     _check_finished = Signal(object, object)
     _apply_finished = Signal(str, object)
+    _switch_finished = Signal(str, str, object)
 
     def __init__(self, window, initial_info: UpdateInfo | None = None):
         super().__init__(window)
@@ -1572,9 +1576,10 @@ class UpdateDialog(QDialog):
         self._busy = False
 
         self.setWindowTitle("Software Updates")
-        self.resize(580, 460)
+        self.resize(580, 520)
         self._check_finished.connect(self._on_check_done)
         self._apply_finished.connect(self._on_apply_done)
+        self._switch_finished.connect(self._on_switch_done)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -1635,6 +1640,40 @@ class UpdateDialog(QDialog):
         p_lay.addWidget(chk_sw)
         p_lay.addWidget(pull_sw)
         root.addWidget(prefs)
+
+        # OS-aware Update Channel switcher (windows/windows-testing on Windows, main/testing on Linux)
+        cur_branch = current_git_branch()
+        self._channels = available_channels()
+        if cur_branch:
+            ch_card = QFrame()
+            ch_card.setProperty("card", True)
+            ch_lay = QVBoxLayout(ch_card)
+            ch_lay.setContentsMargins(16, 12, 16, 12)
+            ch_lay.setSpacing(8)
+            ch_t = QLabel("Update Channel")
+            ch_t.setProperty("heading", True)
+            self._ch_sub = QLabel(f"Currently on branch: {cur_branch}")
+            self._ch_sub.setProperty("dim", True)
+            ch_lay.addWidget(ch_t)
+            ch_lay.addWidget(self._ch_sub)
+
+            branch_names = [b for b, _ in self._channels]
+            if cur_branch not in branch_names:
+                self._channels.append((cur_branch, f"Current ({cur_branch})"))
+                branch_names.append(cur_branch)
+
+            ch_row = QHBoxLayout()
+            self._ch_combo = QComboBox()
+            for _b, lbl in self._channels:
+                self._ch_combo.addItem(lbl)
+            self._ch_combo.setCurrentIndex(branch_names.index(cur_branch))
+            self._switch_btn = QPushButton("Switch Channel")
+            self._switch_btn.clicked.connect(self._on_switch_channel)
+            ch_row.addWidget(self._ch_combo, 1)
+            ch_row.addWidget(self._switch_btn)
+            ch_lay.addLayout(ch_row)
+            root.addWidget(ch_card)
+
         root.addStretch(1)
 
         foot = QHBoxLayout()
@@ -1656,6 +1695,56 @@ class UpdateDialog(QDialog):
     def _on_toggle_pull(self, checked: bool):
         self._win.config.auto_pull_updates = checked
         self._win.config.save()
+
+    def _on_switch_channel(self):
+        if self._busy:
+            return
+        idx = self._ch_combo.currentIndex()
+        if not (0 <= idx < len(self._channels)):
+            return
+        target_branch, target_label = self._channels[idx]
+        if target_branch == current_git_branch():
+            self._win.toast(f"Already on {target_label}")
+            return
+
+        self._busy = True
+        self._switch_btn.setEnabled(False)
+        self._check_btn.setEnabled(False)
+        self._title_lbl.setText(f"Switching to {target_label}...")
+        self._sub_lbl.setText("")
+
+        def worker():
+            try:
+                msg = switch_git_branch(target_branch)
+                self._switch_finished.emit(target_branch, msg, None)
+            except Exception as exc:
+                self._switch_finished.emit(target_branch, "", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_switch_done(self, target_branch: str, msg: str, err: Exception | None):
+        self._busy = False
+        self._switch_btn.setEnabled(True)
+        self._check_btn.setEnabled(True)
+        if err:
+            QMessageBox.critical(self, "Channel Switch Failed", str(err))
+            self._check_now()
+            return
+        self._ch_sub.setText(f"Currently on branch: {target_branch}")
+        ans = QMessageBox.question(
+            self,
+            "Update Channel Switched",
+            f"{msg}\n\nRestart Steam Save Finder now to use the {target_branch} channel?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            restart_app()
+            self.accept()
+            self._win.close()
+            QTimer.singleShot(150, QApplication.quit)
+        else:
+            self._check_now()
 
     def _check_now(self):
         if self._busy:
