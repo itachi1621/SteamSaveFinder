@@ -334,7 +334,11 @@ def apply_git_update(info: UpdateInfo) -> str:
     rc, out, err = _run_git(repo, "pull", "--ff-only", "origin", branch, timeout=45)
     if rc != 0:
         raise UpdateError(f"git pull failed: {err or out}")
-    return out or f"Updated {branch} to {info.latest_version}."
+    summary = f"Updated Steam Save Finder ({branch}) to the latest version."
+    if info.highlights:
+        bullets = "\n".join(f"• {h}" for h in info.highlights[:6])
+        return f"{summary}\n\nWhat's new:\n{bullets}"
+    return summary
 
 
 def apply_windows_exe_update(info: UpdateInfo) -> str:
