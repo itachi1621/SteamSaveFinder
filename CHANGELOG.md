@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Added Bulk Upload Saves to Google Drive (one-click All / Only New / None selection with live progress)
 - Added a dedicated Cloud button in the header for one-click Google Drive save management
 - Fixed cross-OS Google Drive restore mapping (Deck / Windows / Linux) and running-game checks
 - Fixed re-zipped save archives nesting inside an extra folder when pushed to a Steam Deck or remote PC

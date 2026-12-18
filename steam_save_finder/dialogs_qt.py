@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -1256,6 +1257,10 @@ class GoogleDriveDialog(QDialog):
         cl_title = QLabel("Backed Up Saves on Google Drive")
         cl_title.setProperty("heading", True)
         cl_hdr.addWidget(cl_title, 1)
+        self._bulk_btn = QPushButton("Bulk Upload Saves...")
+        self._bulk_btn.setProperty("primary", True)
+        self._bulk_btn.clicked.connect(self._open_bulk_upload)
+        cl_hdr.addWidget(self._bulk_btn)
         self._cloud_ref_btn = QPushButton("Refresh")
         self._cloud_ref_btn.clicked.connect(self._refresh_cloud_backups)
         cl_hdr.addWidget(self._cloud_ref_btn)
@@ -1572,6 +1577,240 @@ class GoogleDriveDialog(QDialog):
             return
         self._win.toast(f"Connected to Google Drive ({email or 'signed in'})")
         self._refresh_cloud_backups()
+
+    def _open_bulk_upload(self):
+        BulkCloudUploadDialog(self._win).exec()
+        self._refresh_cloud_backups()
+
+
+class BulkCloudUploadDialog(QDialog):
+    _scan_done = Signal(object)
+    _step_done = Signal(int, int, str)
+    _all_done = Signal(int, int, object)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._win = window
+        self._busy = False
+        self._items: list[tuple[Game, list[SaveLocation], QCheckBox, bool]] = []
+
+        self.setWindowTitle("Bulk Upload Saves to Google Drive")
+        self.resize(680, 620)
+        self._scan_done.connect(self._on_scanned)
+        self._step_done.connect(self._on_step)
+        self._all_done.connect(self._on_upload_all_done)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
+
+        # Controls card
+        ctrl = QFrame()
+        ctrl.setProperty("card", True)
+        cl = QVBoxLayout(ctrl)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(8)
+
+        t = QLabel("Upload Local Game Saves to Google Drive")
+        t.setProperty("heading", True)
+        sub = QLabel(
+            "Pick all games or only the ones you want. Each selected game is zipped, verified, and uploaded."
+        )
+        sub.setProperty("dim", True)
+        sub.setWordWrap(True)
+        cl.addWidget(t)
+        cl.addWidget(sub)
+
+        self._note_edit = QLineEdit("Bulk backup")
+        self._note_edit.setPlaceholderText("Optional label / note for all uploads...")
+        cl.addWidget(self._note_edit)
+
+        sel_row = QHBoxLayout()
+        self._sel_lbl = QLabel("Scanning local games for saves...")
+        self._sel_lbl.setProperty("dim", True)
+        sel_row.addWidget(self._sel_lbl, 1)
+
+        self._btn_all = QPushButton("All")
+        self._btn_all.clicked.connect(lambda: self._select_mode("all"))
+        self._btn_new = QPushButton("Only New")
+        self._btn_new.setToolTip("Select only games that do not have a Google Drive backup yet")
+        self._btn_new.clicked.connect(lambda: self._select_mode("new"))
+        self._btn_none = QPushButton("None")
+        self._btn_none.clicked.connect(lambda: self._select_mode("none"))
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.setEnabled(False)
+            sel_row.addWidget(b)
+        cl.addLayout(sel_row)
+
+        self._status_lbl = QLabel("")
+        self._status_lbl.setProperty("dim", True)
+        self._status_lbl.setVisible(False)
+        cl.addWidget(self._status_lbl)
+
+        self._prog = QProgressBar()
+        self._prog.setRange(0, 100)
+        self._prog.setVisible(False)
+        cl.addWidget(self._prog)
+        root.addWidget(ctrl)
+
+        # Scrollable game checklist
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        self._list_lay = QVBoxLayout(host)
+        self._list_lay.setContentsMargins(0, 0, 4, 0)
+        self._list_lay.setSpacing(6)
+        scroll.setWidget(host)
+        root.addWidget(scroll, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        self._upload_btn = QPushButton("Upload Selected")
+        self._upload_btn.setProperty("primary", True)
+        self._upload_btn.setEnabled(False)
+        self._upload_btn.clicked.connect(self._start_upload)
+        foot.addWidget(self._upload_btn)
+        root.addLayout(foot)
+
+        self._scan_games()
+
+    def _scan_games(self):
+        games = [g for g in self._win._all_games if not g.is_tool]
+
+        def worker():
+            cloud_uids: set[str] = set()
+            try:
+                for crec in self._win.gdrive.list_backups(None):
+                    if crec.game_uid:
+                        cloud_uids.add(crec.game_uid)
+            except Exception:
+                pass
+
+            found: list[tuple[Game, list[SaveLocation], bool]] = []
+            for g in sorted(games, key=lambda x: x.name.lower()):
+                rep = self._win._reports.get(g.uid)
+                if rep is None:
+                    try:
+                        rep = self._win.resolver.resolve(g)
+                    except Exception:
+                        continue
+                locs = [l for l in rep.found if l.folder_exists and not l.is_config_only]
+                if not locs:
+                    locs = [l for l in rep.found if l.folder_exists]
+                if locs:
+                    found.append((g, locs, g.uid in cloud_uids))
+            self._scan_done.emit(found)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_scanned(self, found: list[tuple[Game, list[SaveLocation], bool]]):
+        _clear_layout(self._list_lay)
+        self._items.clear()
+        if not found:
+            self._sel_lbl.setText("No local games with detected save folders were found.")
+            lbl = QLabel("No local saves found to upload.")
+            lbl.setProperty("dim", True)
+            self._list_lay.addWidget(lbl)
+            self._list_lay.addStretch(1)
+            return
+
+        on_drive_cnt = sum(1 for _g, _l, on_d in found if on_d)
+        self._sel_lbl.setText(
+            f"Found {len(found)} game(s) with saves ({len(found) - on_drive_cnt} not on Drive yet)"
+        )
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.setEnabled(True)
+
+        for game, locs, on_drive in found:
+            total_files = sum(l.files for l in locs)
+            total_size = sum(l.size for l in locs)
+            rf = QFrame()
+            rf.setStyleSheet("QFrame { background-color: #1c1e26; border: 1px solid #2e3140; border-radius: 8px; }")
+            row = QHBoxLayout(rf)
+            row.setContentsMargins(12, 8, 12, 8)
+            chk = QCheckBox(
+                f"{game.name} (#{game.appid})\n"
+                f"  {total_files:,} file{'s' if total_files != 1 else ''} · {format_bytes(total_size)} · "
+                + ("Already on Drive" if on_drive else "Not on Drive yet")
+            )
+            chk.setChecked(True)
+            chk.toggled.connect(lambda _c=False: self._update_count())
+            row.addWidget(chk, 1)
+            self._list_lay.addWidget(rf)
+            self._items.append((game, locs, chk, on_drive))
+        self._list_lay.addStretch(1)
+        self._update_count()
+
+    def _select_mode(self, mode: str):
+        if self._busy:
+            return
+        for _g, _l, chk, on_drive in self._items:
+            if mode == "all":
+                chk.setChecked(True)
+            elif mode == "new":
+                chk.setChecked(not on_drive)
+            else:
+                chk.setChecked(False)
+        self._update_count()
+
+    def _update_count(self):
+        n = sum(1 for _g, _l, chk, _d in self._items if chk.isChecked())
+        self._upload_btn.setText(f"Upload Selected ({n})" if n else "Upload Selected")
+        self._upload_btn.setEnabled(n > 0 and not self._busy)
+
+    def _start_upload(self):
+        if self._busy:
+            return
+        selected = [(g, locs) for g, locs, chk, _d in self._items if chk.isChecked()]
+        if not selected:
+            return
+        note = self._note_edit.text().strip() or "Bulk backup"
+        self._busy = True
+        self._upload_btn.setEnabled(False)
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.setEnabled(False)
+        self._status_lbl.setVisible(True)
+        self._prog.setVisible(True)
+        self._prog.setValue(0)
+
+        def worker():
+            ok_count = 0
+            errors: list[str] = []
+            total = len(selected)
+            for idx, (game, locs) in enumerate(selected, 1):
+                self._step_done.emit(idx - 1, total, f"Backing up & uploading {game.name} ({idx}/{total})...")
+                try:
+                    rec = self._win.backups.create_backup(game, locs, note=note)
+                    self._win.gdrive.upload_backup(rec)
+                    ok_count += 1
+                except Exception as exc:
+                    errors.append(f"{game.name}: {exc}")
+                self._step_done.emit(idx, total, f"Finished {game.name} ({idx}/{total})")
+            self._all_done.emit(ok_count, total, errors)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_step(self, done: int, total: int, status: str):
+        self._prog.setValue(int((done / max(total, 1)) * 100))
+        self._status_lbl.setText(status)
+
+    def _on_upload_all_done(self, ok_count: int, total: int, errors: list[str]):
+        self._busy = False
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.setEnabled(True)
+        self._update_count()
+        self._status_lbl.setText(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+        self._win.toast(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+
+        body = f"Successfully backed up and uploaded {ok_count} of {total} selected game(s) to Google Drive."
+        if errors:
+            body += "\n\nSkipped / Failed:\n• " + "\n• ".join(errors[:6])
+        QMessageBox.information(self, "Bulk Upload Complete", body)
+        if not errors:
+            self.accept()
 
 
 # --------------------------------------------------------------- Update Dialog
