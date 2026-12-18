@@ -159,6 +159,11 @@ class AgentRemoteTests(unittest.TestCase):
             self.assertIn("available", upd)
             self.assertIn("current_version", upd)
 
+            # Delete remote backup
+            del_res = client.delete_backup("steam", 123456, bk["id"])
+            self.assertEqual(del_res["deleted"], bk["id"])
+            self.assertEqual(len(client.list_backups("steam", 123456)), 0)
+
             # Pull saves from Deck -> local PC (with safety backup of PC save)
             pull_res = client.pull_to_folder(
                 "steam",

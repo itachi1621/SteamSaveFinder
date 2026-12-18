@@ -2783,6 +2783,7 @@ class RemoteBackupsDialog(QDialog):
     _created = Signal(object, object)
     _restored = Signal(object, object)
     _downloaded = Signal(str, object)
+    _deleted = Signal(object)
 
     def __init__(self, window, remote_game: Game):
         super().__init__(window)
@@ -2797,6 +2798,7 @@ class RemoteBackupsDialog(QDialog):
         self._created.connect(self._on_created)
         self._restored.connect(self._on_restored)
         self._downloaded.connect(self._on_downloaded)
+        self._deleted.connect(self._on_deleted)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -2934,6 +2936,11 @@ class RemoteBackupsDialog(QDialog):
             rst.setProperty("primary", True)
             rst.clicked.connect(lambda _c=False, r=rec: self._confirm_restore(r))
             row.addWidget(rst)
+
+            dlt = QPushButton("Delete")
+            dlt.setProperty("danger", True)
+            dlt.clicked.connect(lambda _c=False, r=rec: self._confirm_delete(r))
+            row.addWidget(dlt)
             self._list_box.addWidget(rf)
 
     def _download_to_pc(self, rec: dict):
@@ -3068,6 +3075,37 @@ class RemoteBackupsDialog(QDialog):
             msg += f"\nSafety backup: {res['safety_backup']}"
         self._win.toast(msg.splitlines()[0])
         QMessageBox.information(self, "Remote Restore Complete", msg)
+
+    def _confirm_delete(self, rec: dict):
+        if self._busy:
+            return
+        ans = QMessageBox.question(
+            self,
+            f"Delete Backup on {self._device.name}?",
+            f"Permanently delete {rec.get('id')} ({format_bytes(int(rec.get('archive_size') or 0))}) from {self._device.name}?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._busy = True
+
+        def worker():
+            try:
+                RemoteAgentClient(self._device).delete_backup(self._game.kind, self._game.appid, rec["id"])
+                self._deleted.emit(None)
+            except Exception as exc:
+                self._deleted.emit(exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_deleted(self, err: Exception | None):
+        self._busy = False
+        if err:
+            QMessageBox.critical(self, "Delete Remote Backup Failed", str(err))
+            return
+        self._win.toast(f"Deleted backup from {self._device.name}")
+        self._refresh()
 
 
 # ------------------------------------------- Push Backup Archive to Device
