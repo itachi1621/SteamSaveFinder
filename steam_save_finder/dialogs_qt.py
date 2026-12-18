@@ -29,12 +29,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, AUTHOR, VERSION
-from .agent import DEFAULT_AGENT_PORT, _local_ip_hint
+from .agent import DEFAULT_AGENT_PORT, _is_game_running, _local_ip_hint
 from .backup import (
     BackupRecord,
     OperationResult,
     SaveOperationError,
     TransferTargetPath,
+    resolve_restore_override,
 )
 from .desktop import format_bytes, format_timestamp, open_uri, pretty_path
 from .gdrive import CloudBackupRecord, DriveError, parse_credentials_json
@@ -513,6 +514,14 @@ class BackupRestoreDialog(QDialog):
     def _confirm_restore(self, rec: BackupRecord):
         if self._busy:
             return
+        if _is_game_running(self._game):
+            QMessageBox.warning(
+                self,
+                "Game Is Currently Running",
+                f"Close {self._game.name} before restoring saves so the game does not overwrite them.",
+            )
+            return
+        override = resolve_restore_override(rec, self._report)
         dlg = QDialog(self)
         dlg.setWindowTitle("Restore Save Backup?")
         dlg.resize(520, 260)
@@ -520,7 +529,10 @@ class BackupRestoreDialog(QDialog):
         lay.setContentsMargins(18, 18, 18, 18)
         lay.setSpacing(10)
 
-        targets_txt = "\n".join(f"• {pretty_path(l.original_path)}" for l in rec.locations)
+        if override:
+            targets_txt = f"• {pretty_path(override)} (mapped to this PC's save folder)"
+        else:
+            targets_txt = "\n".join(f"• {pretty_path(l.original_path)}" for l in rec.locations)
         msg = QLabel(
             f"Restore {rec.total_files:,} file(s) from {format_timestamp(rec.created_at)} to:\n\n{targets_txt}"
         )
@@ -547,9 +559,9 @@ class BackupRestoreDialog(QDialog):
         lay.addLayout(btns)
 
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._run_restore(rec, clean_chk.isChecked(), safety_chk.isChecked())
+            self._run_restore(rec, clean_chk.isChecked(), safety_chk.isChecked(), override)
 
-    def _run_restore(self, rec: BackupRecord, clean_replace: bool, safety_backup: bool):
+    def _run_restore(self, rec: BackupRecord, clean_replace: bool, safety_backup: bool, override_target: str = ""):
         self._busy = True
 
         def worker():
@@ -559,6 +571,7 @@ class BackupRestoreDialog(QDialog):
                     game=self._game,
                     clean_replace=clean_replace,
                     create_safety_backup=safety_backup,
+                    override_target=override_target,
                 )
                 self._restore_finished.emit(res, None)
             except Exception as exc:
@@ -2560,6 +2573,13 @@ class DeviceSyncDialog(QDialog):
 
         if is_push and not local_loc.folder_exists:
             QMessageBox.warning(self, "No Local Saves", "Selected local save folder does not exist yet.")
+            return
+        if not is_push and _is_game_running(self._game):
+            QMessageBox.warning(
+                self,
+                "Game Is Currently Running",
+                f"Close {self._game.name} before pulling saves from {dev.name} so the game does not overwrite them.",
+            )
             return
         if not is_push and not remote_loc.get("matched"):
             QMessageBox.warning(self, "No Remote Saves", "Selected remote save folder has no files yet.")

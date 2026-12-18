@@ -368,6 +368,11 @@ class MainWindow(QMainWindow):
         dev_btn.clicked.connect(self._open_devices_dialog)
         hdr.addWidget(dev_btn)
 
+        cloud_btn = QPushButton("Cloud")
+        cloud_btn.setToolTip("Manage Cloud Saves (Google Drive)")
+        cloud_btn.clicked.connect(self._open_gdrive_dialog)
+        hdr.addWidget(cloud_btn)
+
         menu_btn = QPushButton("☰")
         menu_btn.setProperty("flat", True)
         menu = QMenu(self)
