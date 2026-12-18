@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Fixed re-zipped save archives nesting inside an extra folder when pushed to a Steam Deck or remote PC
 - Browse, download to any folder, push to devices, and delete Google Drive backups even for games not installed locally
 - Push any local, Google Drive, or remote backup (.zip) directly to a Steam Deck or remote PC
 - Delete remote Steam Deck / PC backups directly from inside the app

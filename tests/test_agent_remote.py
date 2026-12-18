@@ -164,6 +164,81 @@ class AgentRemoteTests(unittest.TestCase):
             self.assertEqual(del_res["deleted"], bk["id"])
             self.assertEqual(len(client.list_backups("steam", 123456)), 0)
 
+            # Regression test: re-zipped extracted save folder unwraps instead of nesting
+            import shutil
+            import zipfile
+
+            rezip_path = os.path.join(self.root, "Test_Game_123456_20261217_195625.zip")
+            with zipfile.ZipFile(rezip_path, "w") as zf:
+                zf.writestr("Test_Game_123456_20261217_195625/deck_slot.sav", b"EDITED_MONEY_15000")
+                zf.writestr("__MACOSX/Test_Game_123456_20261217_195625/._deck_slot.sav", b"junk")
+            res_rezip = client.push_backup_archive(
+                rezip_path,
+                "steam",
+                123456,
+                remote_path=self.remote_save,
+                clean_replace=True,
+                safety_backup=False,
+            )
+            self.assertEqual(res_rezip["files_copied"], 1)
+            with open(os.path.join(self.remote_save, "deck_slot.sav"), "rb") as fh:
+                self.assertEqual(fh.read(), b"EDITED_MONEY_15000")
+            self.assertFalse(os.path.exists(os.path.join(self.remote_save, "Test_Game_123456_20261217_195625")))
+
+            # Regression test: re-zipped backup (<wrapper>/loc_0/... + backup_manifest.json) unwraps cleanly
+            rezip_bk = os.path.join(self.root, "custom_name.zip")
+            with zipfile.ZipFile(rezip_bk, "w") as zf:
+                zf.writestr("outer_dir/loc_0/deck_slot.sav", b"FROM_WRAPPED_LOC0")
+                zf.writestr("outer_dir/backup_manifest.json", b'{"format_version": 1}')
+            res_loc = client.push_backup_archive(
+                rezip_bk,
+                "steam",
+                123456,
+                remote_path=self.remote_save,
+                clean_replace=True,
+                safety_backup=False,
+            )
+            self.assertEqual(res_loc["files_copied"], 1)
+            with open(os.path.join(self.remote_save, "deck_slot.sav"), "rb") as fh:
+                self.assertEqual(fh.read(), b"FROM_WRAPPED_LOC0")
+            self.assertFalse(os.path.exists(os.path.join(self.remote_save, "backup_manifest.json")))
+
+            # Regression test: arbitrary wrapper folder whose files match root files in dest_dir unwraps on agent
+            rezip_arb = os.path.join(self.root, "arbitrary.zip")
+            with zipfile.ZipFile(rezip_arb, "w") as zf:
+                zf.writestr("my_edited_folder/deck_slot.sav", b"MATCHED_ROOT_FILE")
+            res_arb = client.push_backup_archive(
+                rezip_arb,
+                "steam",
+                123456,
+                remote_path=self.remote_save,
+                clean_replace=False,
+                safety_backup=False,
+            )
+            self.assertEqual(res_arb["files_copied"], 1)
+            with open(os.path.join(self.remote_save, "deck_slot.sav"), "rb") as fh:
+                self.assertEqual(fh.read(), b"MATCHED_ROOT_FILE")
+            self.assertFalse(os.path.exists(os.path.join(self.remote_save, "my_edited_folder")))
+
+            # Regression test: genuine game subfolder (Slot1/) is preserved and NOT unwrapped
+            slot_zip = os.path.join(self.root, "slot_backup.zip")
+            with zipfile.ZipFile(slot_zip, "w") as zf:
+                zf.writestr("Slot1/slot_data.sav", b"REAL_SUBFOLDER")
+            res_slot = client.push_backup_archive(
+                slot_zip,
+                "steam",
+                123456,
+                remote_path=self.remote_save,
+                clean_replace=False,
+                safety_backup=False,
+            )
+            self.assertEqual(res_slot["files_copied"], 1)
+            self.assertTrue(os.path.isfile(os.path.join(self.remote_save, "Slot1", "slot_data.sav")))
+            # Restore original deck_slot.sav for the pull/push assertions below
+            with open(os.path.join(self.remote_save, "deck_slot.sav"), "wb") as fh:
+                fh.write(b"DECK_SAVE_V1")
+            shutil.rmtree(os.path.join(self.remote_save, "Slot1"))
+
             # Pull saves from Deck -> local PC (with safety backup of PC save)
             pull_res = client.pull_to_folder(
                 "steam",

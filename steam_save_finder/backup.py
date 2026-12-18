@@ -152,6 +152,115 @@ def _validate_zip_member(member: str, dest_root: str) -> str:
     return dest
 
 
+_ARCHIVE_JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini", "backup_manifest.json", "manifest.json"}
+_SSF_WRAPPER_RE = re.compile(
+    r"^(?:safety_)?\d{8}_\d{6}_|_\d+_\d{8}_\d{6}$",
+    re.IGNORECASE,
+)
+
+
+def extract_save_archive_to_dir(
+    archive_path: str,
+    staging_dir: str,
+    *,
+    location_index: int = 0,
+    dest_dir: str = "",
+    archive_stem: str = "",
+) -> int:
+    """Safely extract a save or backup .zip into staging_dir, unwrapping re-zipped wrapper folders.
+
+    Handles:
+    - SteamSaveFinder backups (loc_0/..., backup_manifest.json)
+    - Re-zipped backups (<wrapper>/loc_0/..., <wrapper>/backup_manifest.json)
+    - Re-zipped extracted save folders (<wrapper>/save0) without disturbing real game subfolders
+    """
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise SaveOperationError(f"Archive is corrupted ({bad}).")
+
+        entries: list[tuple[zipfile.ZipInfo, str]] = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            raw_name = info.filename.replace("\\", "/").lstrip("/")
+            parts = [p for p in raw_name.split("/") if p]
+            if not parts:
+                continue
+            if any(p == "__MACOSX" for p in parts):
+                continue
+            if parts[-1].lower() in _ARCHIVE_JUNK_NAMES:
+                continue
+            entries.append((info, "/".join(parts)))
+
+        if not entries:
+            return 0
+
+        # Step 1: Unwrap loc_N/ (at root or inside a single re-zipped wrapper folder)
+        loc_prefix = f"loc_{location_index}/"
+        if any(rel.startswith(loc_prefix) for _, rel in entries):
+            entries = [(info, rel[len(loc_prefix):]) for info, rel in entries if rel.startswith(loc_prefix)]
+        else:
+            top_parts = {rel.split("/", 1)[0] for _, rel in entries if "/" in rel}
+            has_root_files = any("/" not in rel for _, rel in entries)
+            if not has_root_files and len(top_parts) == 1:
+                wrapper = next(iter(top_parts))
+                wrapped_loc = f"{wrapper}/{loc_prefix}"
+                if any(rel.startswith(wrapped_loc) for _, rel in entries):
+                    entries = [
+                        (info, rel[len(wrapped_loc):])
+                        for info, rel in entries
+                        if rel.startswith(wrapped_loc)
+                    ]
+
+        # Step 2: Unwrap a single top-level wrapper folder when it looks like a re-zipped archive folder
+        has_root_files = any("/" not in rel for _, rel in entries)
+        top_parts = {rel.split("/", 1)[0] for _, rel in entries if "/" in rel}
+        if not has_root_files and len(top_parts) == 1:
+            wrapper = next(iter(top_parts))
+            dest_has_same_subdir = bool(dest_dir and os.path.isdir(os.path.join(dest_dir, wrapper)))
+            if not dest_has_same_subdir:
+                should_unwrap = False
+                if archive_stem and wrapper.lower() == archive_stem.lower():
+                    should_unwrap = True
+                elif dest_dir and wrapper.lower() == os.path.basename(dest_dir.rstrip("\\/")).lower():
+                    should_unwrap = True
+                elif _SSF_WRAPPER_RE.search(wrapper):
+                    should_unwrap = True
+                elif dest_dir and os.path.isdir(dest_dir):
+                    try:
+                        existing_root_files = {
+                            fn.lower()
+                            for fn in os.listdir(dest_dir)
+                            if os.path.isfile(os.path.join(dest_dir, fn))
+                        }
+                    except OSError:
+                        existing_root_files = set()
+                    if existing_root_files:
+                        prefix = f"{wrapper}/"
+                        wrapped_root_files = {
+                            rel[len(prefix):].lower()
+                            for _, rel in entries
+                            if rel.startswith(prefix) and "/" not in rel[len(prefix):]
+                        }
+                        if wrapped_root_files & existing_root_files:
+                            should_unwrap = True
+
+                if should_unwrap:
+                    prefix = f"{wrapper}/"
+                    entries = [(info, rel[len(prefix):]) for info, rel in entries if rel.startswith(prefix)]
+
+        extracted = 0
+        for info, rel in entries:
+            out_file = _validate_zip_member(rel, staging_dir)
+            os.makedirs(os.path.dirname(out_file), exist_ok=True)
+            with zf.open(info, "r") as src_f, open(out_file, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+            extracted += 1
+
+        return extracted
+
+
 # --------------------------------------------------------------- backup manager
 
 
