@@ -1497,6 +1497,7 @@ class GoogleDriveDialog(QDialog):
         self._win.config.save()
         self._win.gdrive.configure(cid, csec)
         self._refresh_status()
+        self._refresh_cloud_backups()
         self._win.toast("Saved Google Drive credentials")
 
     def _on_import_json(self):
@@ -1977,6 +1978,10 @@ class RemoteDevicesDialog(QDialog):
                 row.addWidget(btn)
             else:
                 row.addWidget(_badge("Ready", "success"))
+                pz_btn = QPushButton("Push .zip...")
+                pz_btn.setToolTip(f"Push a local backup .zip file from this PC to {dev.name}")
+                pz_btn.clicked.connect(lambda _c=False, d=dev: self._pick_zip_for_device(d))
+                row.addWidget(pz_btn)
                 upd_btn = QPushButton("Update")
                 upd_btn.setToolTip(f"Check for and install updates on {dev.name}")
                 upd_btn.clicked.connect(lambda _c=False, d=dev: self._check_remote_update(d))
@@ -2055,6 +2060,19 @@ class RemoteDevicesDialog(QDialog):
         self._win.remove_remote_device(dev)
         self._render_devices()
         self._win.toast(f"Removed {dev.name}")
+
+    def _pick_zip_for_device(self, dev: RemoteDevice):
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Choose a Backup .zip to Push to {dev.name}", "", "Zip Archives (*.zip);;All Files (*)"
+        )
+        if not path:
+            return
+        PushBackupToDeviceDialog(
+            self._win,
+            backup_label=os.path.basename(path),
+            archive_path=path,
+            initial_device=dev,
+        ).exec()
 
     def _check_remote_update(self, dev: RemoteDevice):
         self._win.toast(f"Checking for updates on {dev.name}...")
@@ -2802,6 +2820,16 @@ class RemoteBackupsDialog(QDialog):
         row.addWidget(self._note_edit, 1)
         row.addWidget(self._create_btn)
         l1.addLayout(row)
+
+        pz_row = QHBoxLayout()
+        pz_lbl = QLabel(f"Or send a backup .zip file from this PC directly to {self._device.name}:")
+        pz_lbl.setProperty("dim", True)
+        pz_lbl.setWordWrap(True)
+        pz_btn = QPushButton("Push Local Backup (.zip)...")
+        pz_btn.clicked.connect(self._pick_zip_to_push)
+        pz_row.addWidget(pz_lbl, 1)
+        pz_row.addWidget(pz_btn)
+        l1.addLayout(pz_row)
         root.addWidget(c1)
 
         # Existing remote backups card
@@ -2885,6 +2913,18 @@ class RemoteBackupsDialog(QDialog):
             col.addWidget(sl)
             row.addLayout(col, 1)
 
+            xfer = QPushButton("Push to Device")
+            xfer.setToolTip("Transfer this remote backup to another device (e.g. Steam Deck or remote PC)")
+            xfer.clicked.connect(
+                lambda _c=False, r=rec: PushBackupToDeviceDialog(
+                    self._win,
+                    backup_label=r.get("note") or r.get("id") or "Remote backup",
+                    remote_source=(self._device, self._game.kind, self._game.appid, r["id"]),
+                    game_hint=self._game,
+                ).exec()
+            )
+            row.addWidget(xfer)
+
             dl = QPushButton("Save to PC...")
             dl.setToolTip("Download this backup .zip to any local folder on this PC")
             dl.clicked.connect(lambda _c=False, r=rec: self._download_to_pc(r))
@@ -2929,6 +2969,20 @@ class RemoteBackupsDialog(QDialog):
         box.exec()
         if box.clickedButton() == op:
             self._win.open_folder(os.path.dirname(out_path), out_path)
+
+    def _pick_zip_to_push(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Choose a Backup .zip to Push to {self._device.name}", "", "Zip Archives (*.zip);;All Files (*)"
+        )
+        if not path:
+            return
+        PushBackupToDeviceDialog(
+            self._win,
+            backup_label=os.path.basename(path),
+            archive_path=path,
+            game_hint=self._game,
+            initial_device=self._device,
+        ).exec()
 
     def _create_backup(self):
         if self._busy:
@@ -3030,18 +3084,22 @@ class PushBackupToDeviceDialog(QDialog):
         backup_label: str,
         archive_path: str = "",
         cloud_record: CloudBackupRecord | None = None,
+        remote_source: tuple[RemoteDevice, str, int, str] | None = None,
         game_hint: Game | None = None,
         hint_name: str = "",
         hint_appid: int = 0,
+        initial_device: RemoteDevice | None = None,
     ):
         super().__init__(window)
         self._win = window
         self._backup_label = backup_label
         self._archive_path = archive_path
         self._cloud_record = cloud_record
+        self._remote_source = remote_source
         self._game_hint = game_hint
         self._hint_name = hint_name or (game_hint.name if game_hint else "")
         self._hint_appid = hint_appid or (game_hint.appid if game_hint else 0)
+        self._initial_device = initial_device
         self._busy = False
         self._devices: list[RemoteDevice] = []
         self._remote_games: list[tuple[dict, str]] = []
@@ -3064,7 +3122,12 @@ class PushBackupToDeviceDialog(QDialog):
         sl.setContentsMargins(14, 12, 14, 12)
         st = QLabel(backup_label)
         st.setProperty("heading", True)
-        src_kind = "Google Drive cloud backup" if cloud_record else "Local backup archive"
+        if cloud_record:
+            src_kind = "Google Drive cloud backup"
+        elif remote_source:
+            src_kind = f"Backup from {remote_source[0].name}"
+        else:
+            src_kind = "Local backup archive"
         ss = QLabel(src_kind + (f" · {self._hint_name}" if self._hint_name else ""))
         ss.setProperty("dim", True)
         sl.addWidget(st)
@@ -3150,9 +3213,17 @@ class PushBackupToDeviceDialog(QDialog):
         if not self._devices:
             self._dev_combo.addItem("No devices paired - click Manage Devices")
         else:
-            for d in self._devices:
+            sel_idx = 0
+            want_key = (
+                (self._initial_device.device_id or f"{self._initial_device.host}:{self._initial_device.port}")
+                if self._initial_device
+                else ""
+            )
+            for i, d in enumerate(self._devices):
                 self._dev_combo.addItem(f"{d.name} ({d.host}:{d.port})")
-            self._dev_combo.setCurrentIndex(0)
+                if want_key and (d.device_id or f"{d.host}:{d.port}") == want_key:
+                    sel_idx = i
+            self._dev_combo.setCurrentIndex(sel_idx)
         self._dev_combo.blockSignals(False)
         self._load_remote_games()
 
@@ -3285,6 +3356,12 @@ class PushBackupToDeviceDialog(QDialog):
                 if not zip_path and self._cloud_record:
                     tmp_dl_dir = tempfile.mkdtemp(prefix="ssf_cloud_push_")
                     zip_path = self._win.gdrive.download_to_dir(self._cloud_record, tmp_dl_dir)
+                elif not zip_path and self._remote_source:
+                    src_dev, src_kind, src_appid, src_bk_id = self._remote_source
+                    tmp_dl_dir = tempfile.mkdtemp(prefix="ssf_remote_push_")
+                    zip_path = RemoteAgentClient(src_dev).download_backup_to_dir(
+                        src_kind, src_appid, src_bk_id, tmp_dl_dir
+                    )
                 res = RemoteAgentClient(dev).push_backup_archive(
                     zip_path,
                     rg["kind"],
