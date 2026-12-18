@@ -2428,6 +2428,12 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
             rst.set_valign(Gtk.Align.CENTER)
             rst.connect("clicked", lambda _b, r=rec: self._confirm_restore(r))
             row.add_suffix(rst)
+
+            del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text=f"Delete backup from {self._device.name}")
+            del_btn.add_css_class("flat")
+            del_btn.set_valign(Gtk.Align.CENTER)
+            del_btn.connect("clicked", lambda _b, r=rec: self._confirm_delete(r))
+            row.add_suffix(del_btn)
             self._list_group.add(row)
             self._rows.append(row)
         return False
@@ -2555,6 +2561,41 @@ class RemoteBackupsDialog(Adw.PreferencesDialog):
             lambda _d, r: self._win.open_folder(os.path.dirname(saved), saved) if r == "open" else None,
         )
         done.present(self)
+        return False
+
+    def _confirm_delete(self, rec: dict):
+        if self._busy:
+            return
+        dlg = Adw.AlertDialog(
+            heading=f"Delete Backup on {self._device.name}?",
+            body=f"Permanently delete {rec.get('id')} ({format_bytes(int(rec.get('archive_size') or 0))}) from {self._device.name}?",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.connect("response", lambda _d, r: self._run_delete(rec) if r == "delete" else None)
+        dlg.present(self)
+
+    def _run_delete(self, rec: dict):
+        self._set_busy(True)
+
+        def worker():
+            try:
+                RemoteAgentClient(self._device).delete_backup(self._game.kind, self._game.appid, rec["id"])
+                GLib.idle_add(self._on_deleted, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_deleted, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_deleted(self, err: Exception | None):
+        self._set_busy(False)
+        if err:
+            show_error_dialog(self, "Delete Remote Backup Failed", str(err))
+            return False
+        self._win.toast(f"Deleted backup from {self._device.name}")
+        self._refresh()
         return False
 
     def _pick_zip_to_push(self):

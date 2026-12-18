@@ -698,6 +698,22 @@ class AgentServer:
                         })
                         return
 
+                    if action == "delete_backup":
+                        body = self._read_json()
+                        bid = str(body.get("backup_id") or "")
+                        recs = agent.backups.list_backups(game)
+                        rec = next((r for r in recs if r.id == bid), None)
+                        if not rec:
+                            self._send_json(404, {"error": "Backup archive not found"})
+                            return
+                        try:
+                            agent.backups.delete_backup(rec)
+                        except SaveOperationError as exc:
+                            self._send_json(400, {"error": str(exc)})
+                            return
+                        self._send_json(200, {"deleted": bid})
+                        return
+
                     if action == "push":
                         if _is_game_running(game):
                             self._send_json(409, {"error": f"{game.name} is currently running on {agent.device_name}. Close it before syncing saves."})

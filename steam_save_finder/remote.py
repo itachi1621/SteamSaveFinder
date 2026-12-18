@@ -189,6 +189,22 @@ class RemoteAgentClient:
             timeout=120,
         )
 
+    def delete_backup(self, kind: str, appid: int, backup_id: str) -> dict:
+        try:
+            return self._req_json(
+                "POST",
+                f"/api/games/{kind}/{appid}/delete_backup",
+                {"backup_id": backup_id},
+                timeout=30,
+            )
+        except RemoteError as exc:
+            if "HTTP 404" in str(exc) and "Backup archive not found" not in str(exc):
+                raise RemoteError(
+                    f"The agent on {self.device.name} is an older version without remote backup deletion yet. "
+                    f"Update the agent on {self.device.name} from Remote Devices and try again."
+                ) from exc
+            raise
+
     def _gdrive_404_hint(self, exc: RemoteError) -> RemoteError:
         if "HTTP 404" in str(exc):
             return RemoteError(
