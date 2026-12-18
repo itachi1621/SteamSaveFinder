@@ -1705,6 +1705,15 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
                 btn.connect("clicked", lambda _b, d=dev: self._connect_device(d))
                 row.add_suffix(btn)
             else:
+                upd_btn = Gtk.Button(
+                    icon_name="software-update-available-symbolic",
+                    tooltip_text=f"Check for and install updates on {dev.name}",
+                )
+                upd_btn.add_css_class("flat")
+                upd_btn.set_valign(Gtk.Align.CENTER)
+                upd_btn.connect("clicked", lambda _b, d=dev: self._check_remote_update(d))
+                row.add_suffix(upd_btn)
+
                 gd_btn = Gtk.Button(label="Google Drive", tooltip_text=f"Configure Google Drive on {dev.name}")
                 gd_btn.set_valign(Gtk.Align.CENTER)
                 gd_btn.connect("clicked", lambda _b, d=dev: self._open_remote_gdrive(d))
@@ -1808,6 +1817,77 @@ class RemoteDevicesDialog(Adw.PreferencesDialog):
     def _open_remote_gdrive(self, dev: RemoteDevice):
         dlg = RemoteGDriveDialog(self._win, dev)
         dlg.present(self)
+
+    def _check_remote_update(self, dev: RemoteDevice):
+        self._win.toast(f"Checking for updates on {dev.name}...")
+
+        def worker():
+            try:
+                info = RemoteAgentClient(dev).check_remote_update()
+                GLib.idle_add(self._on_remote_update_checked, dev, info, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_update_checked, dev, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_update_checked(self, dev: RemoteDevice, info: dict | None, err: Exception | None):
+        if err:
+            show_error_dialog(self, f"Could Not Check Updates on {dev.name}", str(err))
+            return False
+
+        if not info.get("available"):
+            ver = info.get("current_version") or "latest"
+            branch = info.get("branch") or ""
+            sub = f"{dev.name} is already up to date ({ver}" + (f" on {branch}" if branch else "") + ")."
+            done = Adw.AlertDialog(heading="Remote Agent Up to Date", body=sub)
+            done.add_response("ok", "OK")
+            done.set_default_response("ok")
+            done.present(self)
+            return False
+
+        highlights = info.get("highlights") or []
+        lines = [
+            f"A new version is available for {dev.name} ({info.get('current_version')} -> {info.get('latest_version')}).",
+        ]
+        if highlights:
+            lines.append("\nWhat's new:\n• " + "\n• ".join(highlights[:6]))
+        if info.get("headless"):
+            lines.append("\nThe agent will pull the update and restart itself automatically.")
+
+        dlg = Adw.AlertDialog(heading=f"Update {dev.name}?", body="\n".join(lines))
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("update", "Update & Restart Agent" if info.get("headless") else "Pull Update")
+        dlg.set_response_appearance("update", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("update")
+        dlg.connect("response", lambda _d, r: self._apply_remote_update(dev) if r == "update" else None)
+        dlg.present(self)
+        return False
+
+    def _apply_remote_update(self, dev: RemoteDevice):
+        self._win.toast(f"Updating {dev.name}...")
+
+        def worker():
+            try:
+                res = RemoteAgentClient(dev).apply_remote_update()
+                GLib.idle_add(self._on_remote_update_applied, dev, res, None)
+            except Exception as exc:
+                GLib.idle_add(self._on_remote_update_applied, dev, None, exc)
+
+        self._win._pool.submit(worker)
+
+    def _on_remote_update_applied(self, dev: RemoteDevice, res: dict | None, err: Exception | None):
+        if err:
+            show_error_dialog(self, f"Remote Update Failed on {dev.name}", str(err))
+            return False
+        msg = res.get("message") or f"Updated {dev.name}."
+        if res.get("restarting"):
+            msg += f"\n\n{dev.name}'s agent is restarting automatically (usually takes ~3-5 seconds)."
+        self._win.toast(f"Updated {dev.name}")
+        done = Adw.AlertDialog(heading=f"Updated {dev.name}", body=msg)
+        done.add_response("ok", "Done")
+        done.set_default_response("ok")
+        done.present(self)
+        return False
 
 
 # ------------------------------------------------------- Direct Device Sync
