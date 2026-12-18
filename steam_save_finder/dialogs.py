@@ -1015,13 +1015,21 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
         # All Cloud Backups Manager (shown right under account status so it's immediately visible)
         self._all_cloud_group = Adw.PreferencesGroup(
             title="Backed Up Saves on Google Drive",
-            description="View, download to any local folder, push to a remote device, or delete any backup on Google Drive.",
+            description="View, bulk upload, download to any local folder, push to a remote device, or delete backups on Google Drive.",
         )
+        hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._bulk_btn = Gtk.Button(label="Bulk Upload Saves...")
+        self._bulk_btn.add_css_class("suggested-action")
+        self._bulk_btn.set_valign(Gtk.Align.CENTER)
+        self._bulk_btn.connect("clicked", lambda *_: self._open_bulk_upload())
+        hdr_box.append(self._bulk_btn)
+
         ref_cloud_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh all Google Drive backups")
         ref_cloud_btn.add_css_class("flat")
         ref_cloud_btn.set_valign(Gtk.Align.CENTER)
         ref_cloud_btn.connect("clicked", lambda *_: self._refresh_all_cloud())
-        self._all_cloud_group.set_header_suffix(ref_cloud_btn)
+        hdr_box.append(ref_cloud_btn)
+        self._all_cloud_group.set_header_suffix(hdr_box)
         page.add(self._all_cloud_group)
 
         # OAuth credentials group
@@ -1079,6 +1087,7 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
             self._auth_btn.set_label("Sign Out")
             self._auth_btn.remove_css_class("suggested-action")
             self._auth_btn.add_css_class("destructive-action")
+            self._bulk_btn.set_visible(True)
         else:
             self._status_row.set_title("Not Connected")
             self._status_row.set_subtitle(
@@ -1087,6 +1096,7 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
             self._auth_btn.set_label("Sign in with Google")
             self._auth_btn.remove_css_class("destructive-action")
             self._auth_btn.add_css_class("suggested-action")
+            self._bulk_btn.set_visible(False)
 
     def _on_auto_toggled(self, sw: Adw.SwitchRow, _pspec):
         self._win.config.gdrive_auto_upload = sw.get_active()
@@ -1334,6 +1344,235 @@ class GoogleDriveDialog(Adw.PreferencesDialog):
         self._refresh_all_cloud()
         if self._on_changed:
             self._on_changed()
+        return False
+
+    def _open_bulk_upload(self):
+        dlg = BulkCloudUploadDialog(self._win, on_done=self._refresh_all_cloud)
+        dlg.present(self)
+
+
+class BulkCloudUploadDialog(Adw.PreferencesDialog):
+    """Idiot-proof bulk backup & upload dialog for sending local game saves to Google Drive."""
+
+    def __init__(self, window, on_done=None):
+        super().__init__()
+        self._win = window
+        self._on_done = on_done
+        self._busy = False
+        self._items: list[tuple[Game, list[SaveLocation], Gtk.CheckButton, bool]] = []
+        self._rows: list[Gtk.Widget] = []
+
+        self.set_title("Bulk Upload Saves to Google Drive")
+        self.set_content_width(680)
+        self.set_content_height(620)
+
+        page = Adw.PreferencesPage()
+        self.add(page)
+
+        ctrl_group = Adw.PreferencesGroup(
+            title="Upload Local Game Saves to Google Drive",
+            description="Pick all games or only the ones you want. Each selected game is zipped, verified, and uploaded.",
+        )
+        self._note_entry = Adw.EntryRow(title="Optional Label / Note for All Uploads")
+        self._note_entry.set_text("Bulk backup")
+        ctrl_group.add(self._note_entry)
+
+        sel_row = Adw.ActionRow(
+            title="Quick Selection",
+            subtitle="Scanning local games for saves...",
+        )
+        self._sel_row = sel_row
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_valign(Gtk.Align.CENTER)
+        self._btn_all = Gtk.Button(label="All")
+        self._btn_all.connect("clicked", lambda *_: self._select_mode("all"))
+        self._btn_new = Gtk.Button(label="Only New")
+        self._btn_new.set_tooltip_text("Select only games that do not have a Google Drive backup yet")
+        self._btn_new.connect("clicked", lambda *_: self._select_mode("new"))
+        self._btn_none = Gtk.Button(label="None")
+        self._btn_none.connect("clicked", lambda *_: self._select_mode("none"))
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.set_sensitive(False)
+            btn_box.append(b)
+        sel_row.add_suffix(btn_box)
+        ctrl_group.add(sel_row)
+
+        act_row = Adw.ActionRow(title="Ready to upload", subtitle="Select games below and click Upload Selected.")
+        self._act_row = act_row
+        self._spinner = Gtk.Spinner(spinning=True)
+        self._spinner.set_valign(Gtk.Align.CENTER)
+        act_row.add_suffix(self._spinner)
+
+        self._upload_btn = Gtk.Button(label="Upload Selected")
+        self._upload_btn.add_css_class("suggested-action")
+        self._upload_btn.set_valign(Gtk.Align.CENTER)
+        self._upload_btn.set_sensitive(False)
+        self._upload_btn.connect("clicked", lambda *_: self._start_upload())
+        act_row.add_suffix(self._upload_btn)
+        ctrl_group.add(act_row)
+
+        self._progress = Gtk.ProgressBar()
+        self._progress.set_visible(False)
+        self._progress.set_margin_top(6)
+        self._progress.set_margin_bottom(6)
+        ctrl_group.add(self._progress)
+        page.add(ctrl_group)
+
+        self._list_group = Adw.PreferencesGroup(title="Games with Detected Saves")
+        page.add(self._list_group)
+
+        self._scan_games()
+
+    def _scan_games(self):
+        games = [g for g in self._win._all_games if not g.is_tool]
+
+        def worker():
+            cloud_uids: set[str] = set()
+            try:
+                for crec in self._win.gdrive.list_backups(None):
+                    if crec.game_uid:
+                        cloud_uids.add(crec.game_uid)
+            except Exception:
+                pass
+
+            found: list[tuple[Game, list[SaveLocation], bool]] = []
+            for g in sorted(games, key=lambda x: x.name.lower()):
+                rep = self._win._reports.get(g.uid)
+                if rep is None:
+                    try:
+                        rep = self._win.resolver.resolve(g)
+                    except Exception:
+                        continue
+                locs = [l for l in rep.found if l.folder_exists and not l.is_config_only]
+                if not locs:
+                    locs = [l for l in rep.found if l.folder_exists]
+                if locs:
+                    found.append((g, locs, g.uid in cloud_uids))
+            GLib.idle_add(self._on_scanned, found)
+
+        self._win._pool.submit(worker)
+
+    def _on_scanned(self, found: list[tuple[Game, list[SaveLocation], bool]]):
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        for r in self._rows:
+            self._list_group.remove(r)
+        self._rows.clear()
+        self._items.clear()
+
+        if not found:
+            self._sel_row.set_subtitle("No local games with detected save folders were found.")
+            row = Adw.ActionRow(title="No local saves found to upload")
+            self._list_group.add(row)
+            self._rows.append(row)
+            return False
+
+        on_drive_cnt = sum(1 for _g, _l, on_d in found if on_d)
+        self._sel_row.set_subtitle(
+            f"Found {len(found)} game(s) with saves ({len(found) - on_drive_cnt} not on Drive yet)"
+        )
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.set_sensitive(True)
+
+        for game, locs, on_drive in found:
+            total_files = sum(l.files for l in locs)
+            total_size = sum(l.size for l in locs)
+            sub_parts = [
+                f"#{game.appid}",
+                f"{total_files:,} file{'s' if total_files != 1 else ''}",
+                format_bytes(total_size),
+                "Already on Drive" if on_drive else "Not on Drive yet",
+            ]
+            row = Adw.ActionRow(title=_escape(game.name), subtitle=_escape(" · ".join(sub_parts)))
+            chk = Gtk.CheckButton()
+            chk.set_active(True)
+            chk.set_valign(Gtk.Align.CENTER)
+            chk.connect("toggled", lambda *_: self._update_count())
+            row.add_prefix(chk)
+            row.set_activatable_widget(chk)
+            self._list_group.add(row)
+            self._rows.append(row)
+            self._items.append((game, locs, chk, on_drive))
+
+        self._update_count()
+        return False
+
+    def _select_mode(self, mode: str):
+        if self._busy:
+            return
+        for _g, _l, chk, on_drive in self._items:
+            if mode == "all":
+                chk.set_active(True)
+            elif mode == "new":
+                chk.set_active(not on_drive)
+            else:
+                chk.set_active(False)
+        self._update_count()
+
+    def _update_count(self):
+        n = sum(1 for _g, _l, chk, _d in self._items if chk.get_active())
+        self._upload_btn.set_label(f"Upload Selected ({n})" if n else "Upload Selected")
+        self._upload_btn.set_sensitive(n > 0 and not self._busy)
+
+    def _start_upload(self):
+        if self._busy:
+            return
+        selected = [(g, locs) for g, locs, chk, _d in self._items if chk.get_active()]
+        if not selected:
+            return
+        note = self._note_entry.get_text().strip() or "Bulk backup"
+        self._busy = True
+        self._upload_btn.set_sensitive(False)
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.set_sensitive(False)
+        self._spinner.set_visible(True)
+        self._spinner.start()
+        self._progress.set_visible(True)
+        self._progress.set_fraction(0.0)
+
+        def worker():
+            ok_count = 0
+            errors: list[str] = []
+            total = len(selected)
+            for idx, (game, locs) in enumerate(selected, 1):
+                GLib.idle_add(self._on_step, idx - 1, total, f"Backing up & uploading {game.name} ({idx}/{total})...")
+                try:
+                    rec = self._win.backups.create_backup(game, locs, note=note)
+                    self._win.gdrive.upload_backup(rec)
+                    ok_count += 1
+                except Exception as exc:
+                    errors.append(f"{game.name}: {exc}")
+                GLib.idle_add(self._on_step, idx, total, f"Finished {game.name} ({idx}/{total})")
+            GLib.idle_add(self._on_upload_all_done, ok_count, total, errors)
+
+        self._win._pool.submit(worker)
+
+    def _on_step(self, done: int, total: int, status: str):
+        self._progress.set_fraction(done / max(total, 1))
+        self._act_row.set_title(_escape(status))
+        return False
+
+    def _on_upload_all_done(self, ok_count: int, total: int, errors: list[str]):
+        self._busy = False
+        self._spinner.stop()
+        self._spinner.set_visible(False)
+        for b in (self._btn_all, self._btn_new, self._btn_none):
+            b.set_sensitive(True)
+        self._update_count()
+        self._act_row.set_title(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+
+        if self._on_done:
+            self._on_done()
+        self._win.toast(f"Uploaded {ok_count}/{total} game(s) to Google Drive")
+
+        body = f"Successfully backed up and uploaded {ok_count} of {total} selected game(s) to Google Drive."
+        if errors:
+            body += "\n\nSkipped / Failed:\n• " + "\n• ".join(errors[:6])
+        dlg = Adw.AlertDialog(heading="Bulk Upload Complete", body=body)
+        dlg.add_response("ok", "Done")
+        dlg.set_default_response("ok")
+        dlg.connect("response", lambda *_: self.close() if not errors else None)
+        dlg.present(self)
         return False
 
 
